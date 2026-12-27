@@ -27,10 +27,12 @@ import org.tools4j.mmap.core.base.Describable;
 import org.tools4j.mmap.core.base.ErrorListener;
 import org.tools4j.mmap.core.base.LifecycleListener;
 import org.tools4j.mmap.core.config.CoreConfigurations;
+import org.tools4j.mmap.core.internal.FileChannels;
 import org.tools4j.mmap.core.unsafe.Unsafe;
 import org.tools4j.mmap.mapping.api.AccessMode;
 import org.tools4j.mmap.mapping.api.FileInitialiser;
 import org.tools4j.mmap.mapping.config.MappingConfigurations;
+import org.tools4j.mmap.mapping.config.ZeroFillMode;
 
 import java.io.File;
 import java.io.IOException;
@@ -52,7 +54,8 @@ import static org.tools4j.mmap.mapping.api.NullValues.NULL_POSITION;
 public class ReadOnlyFileMapper implements FileMapper, Describable {
 
     private final File file;
-    private final FileChannelProvider fileChannelProvider;
+    private final FileHandle fileHandle;
+    private final PreToucher preToucher;
     private volatile long fileSizeCache;
 
     public ReadOnlyFileMapper(final File file, final FileInitialiser fileInitialiser) {
@@ -65,8 +68,11 @@ public class ReadOnlyFileMapper implements FileMapper, Describable {
                               final LifecycleListener lifecycleListener,
                               final ErrorListener errorListener) {
         this.file = requireNonNull(file);
-        this.fileChannelProvider = new FileChannelProvider(this, AccessMode.READ_ONLY, file, fileInitialiser, 0,
+        this.fileHandle = new FileHandle(this, AccessMode.READ_ONLY, file, null, fileInitialiser, 0,
+                ZeroFillMode.WRITE,
                 lifecycleListener, errorListener);
+        this.preToucher = new PreToucher(this, file, false, MappingConfigurations.defaultPreTouchMode(),
+                errorListener);
     }
 
     public ReadOnlyFileMapper(final String fileName, final FileInitialiser fileInitialiser) {
@@ -79,11 +85,11 @@ public class ReadOnlyFileMapper implements FileMapper, Describable {
     }
 
     @Override
-    public long map(final long position, final int length, final boolean preTouch) {
+    public long map(final long position, final int length, final MappingMode mode) {
         assert position >= 0;
         assert length >= 0;
-        //NOTE: relying on fileChannelProvider's closed check
-        final FileChannel channel = fileChannelProvider.get();
+        //NOTE: relying on fileHandle's closed check
+        final FileChannel channel = fileHandle.channel();
         if (channel == null || !channel.isOpen()) {
             return NULL_ADDRESS;
         }
@@ -92,7 +98,11 @@ public class ReadOnlyFileMapper implements FileMapper, Describable {
             if (end > fileSizeCache && end > (fileSizeCache = channel.size())) {
                 return NULL_ADDRESS;
             }
-            return FileChannels.map(channel, AccessMode.READ_ONLY.mapMode(), position, length);
+            final long address = FileChannels.map(channel, AccessMode.READ_ONLY.mapMode(), position, length);
+            if (mode == MappingMode.MAP_AND_TOUCH) {
+                preToucher.preTouch(position, length, address);
+            }
+            return address;
         } catch (final IOException e) {
             throw new UncheckedIOException("Failed to map position " + position + " with length " + length +
                     " of file " + file, e);
@@ -119,13 +129,18 @@ public class ReadOnlyFileMapper implements FileMapper, Describable {
     }
 
     @Override
+    public void sync(final long position, final long address, final int offset, final int length) {
+        validateNotClosed(this);
+    }
+
+    @Override
     public boolean isClosed() {
-        return fileChannelProvider.isClosed();
+        return fileHandle.isClosed();
     }
 
     @Override
     public void close() {
-        fileChannelProvider.closeIfNeeded();
+        fileHandle.closeIfOpened();
     }
 
     @Override

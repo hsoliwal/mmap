@@ -17,14 +17,16 @@ The project has three library modules, and a benchmark:
 * **mmap-mapping**: memory-mapped file regions exposed as memory buffers, with region caching, files rolling over when
   reaching a maximum size, and mapping/unmapping in a background thread; see [Mappings](docs/mappings.md)
 * **mmap-queue**: a persistent off-heap queue built on mmap-mapping, with concurrent appenders and any number of
-  pollers and readers; see [Queues](docs/queues.md)
+  pollers and readers, entries synced to disk in the background or on request, optionally checksummed, recovered after
+  a crash, and an admin tool; see [Queues](docs/queues.md) and [Crash recovery](docs/crash-recovery.md)
 * **mmap-perf**: a command line benchmark comparing the latency of the mmap queue with Chronicle Queue, and (from
   source, not published) microbenchmarks of the memory buffers, see [Benchmarks](docs/benchmarks.md)
 
 ### Quick start
 Map a block of a file and write to it, through the mapping's buffer:
 ```java
-try (FixedMapping mapping = Mappings.fixedMapping(new File("/tmp/fixed.map"), OpenMode.OPEN_OR_CREATE, 0, 64)) {
+File file = new File("/tmp/fixed.map");
+try (MutableMapping mapping = Mappings.fixedMutableMapping(file, OpenMode.OPEN_OR_CREATE, 0, 64)) {
     mapping.buffer().putInt(0, 42);
 }
 ```
@@ -33,14 +35,14 @@ Append to a queue and poll its entries:
 try (Queue queue = Queue.open(new File("/tmp/myQueue"))) {
     queue.createAppender().append("Hello".getBytes(StandardCharsets.US_ASCII));
     Poller poller = queue.createPoller();
-    while (poller.poll((index, buffer, offset, len) -> {
-        System.out.println(index + ":" + buffer.getTextLatin1(offset, len));//0:Hello
+    while (poller.poll((header, buffer, offset, len) -> {
+        System.out.println(header.index() + ":" + buffer.getTextLatin1(offset, len));//0:Hello
         return Move.NEXT;
     }) > 0);
 }
 ```
-More in [Mappings](docs/mappings.md), [Queues](docs/queues.md), [Memory buffers](docs/memory-buffers.md),
-[JVM options](docs/jvm-options.md) and [Benchmarks](docs/benchmarks.md).
+More in [Mappings](docs/mappings.md), [Queues](docs/queues.md), [Crash recovery](docs/crash-recovery.md),
+[Memory buffers](docs/memory-buffers.md), [JVM options](docs/jvm-options.md) and [Benchmarks](docs/benchmarks.md).
 
 ### Maven/Gradle
 

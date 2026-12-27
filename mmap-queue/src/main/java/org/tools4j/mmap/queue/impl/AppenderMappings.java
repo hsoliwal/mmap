@@ -24,7 +24,7 @@
 package org.tools4j.mmap.queue.impl;
 
 import org.tools4j.mmap.core.base.Closeable;
-import org.tools4j.mmap.mapping.api.ElasticMapping;
+import org.tools4j.mmap.mapping.api.DynamicMutableMapping;
 import org.tools4j.mmap.mapping.api.Mappings;
 import org.tools4j.mmap.mapping.api.OpenMode;
 import org.tools4j.mmap.mapping.config.MappingConfig;
@@ -50,20 +50,14 @@ interface AppenderMappings extends Closeable {
      *
      * @return header region
      */
-    ElasticMapping header();
+    DynamicMutableMapping header();
 
     /**
      * Returns the payload region mapping.
      *
      * @return payload region
      */
-    ElasticMapping payload();
-
-    /**
-     * Returns true if the previous payload region is still mapped after moving to the next region: the region cache
-     * must defer unmapping, and be large enough that mapping the next and the map-ahead regions does not evict it.
-     */
-    boolean keepsPreviousPayloadRegionMapped();
+    DynamicMutableMapping payload();
 
     /**
      * Returns true if a payload file of the appender ID existed before these mappings were created; false means that
@@ -77,32 +71,31 @@ interface AppenderMappings extends Closeable {
      * Factory method for appender mappings.
      *
      * @param queueFiles        the queue files
-     * @param idPool            the ID pool
+     * @param metaFile          the meta file, acquiring and releasing the appender ID
      * @param queueConfig       the queue configuration settings
      * @param appenderConfig    configuration for appender mappings
      * @return a new appender mappings instance
      */
     static AppenderMappings create(final QueueFiles queueFiles,
-                                   final AppenderIdPool idPool,
+                                   final QueueMetaFile metaFile,
                                    final QueueConfig queueConfig,
                                    final AppenderConfig appenderConfig) {
         requireNonNull(queueFiles);
         requireNonNull(queueConfig);
-        requireNonNull(idPool);
+        requireNonNull(metaFile);
         final QueueConfig queueCfg = queueConfig.toImmutableQueueConfig();
         final AppenderConfig appenderCfg = appenderConfig.toImmutableAppenderConfig();
 
         return new AppenderMappings() {
-            final int appenderId = idPool.acquire();
+            final int appenderId = metaFile.acquireAppenderId();
             final MappingConfig headerCfg = headerMappingConfig(queueCfg, appenderCfg);
             final MappingConfig payloadCfg = payloadMappingConfig(queueCfg, appenderCfg);
             //NOTE: checked before the payload mapping is created, which may create the file
             final boolean payloadFileExisted = queueFiles.firstPayloadFile(appenderId, payloadCfg.rollFiles()).exists();
-            final ElasticMapping header = Mappings.elasticMapping(queueFiles.headerFile(), OpenMode.OPEN_OR_CREATE,
-                    headerCfg);
-            final ElasticMapping payload = Mappings.elasticMapping(queueFiles.payloadFile(appenderId),
+            final DynamicMutableMapping header = Mappings.dynamicMutableMapping(queueFiles.headerFile(),
+                    OpenMode.OPEN_OR_CREATE, headerCfg);
+            final DynamicMutableMapping payload = Mappings.dynamicMutableMapping(queueFiles.payloadFile(appenderId),
                     OpenMode.OPEN_OR_CREATE, payloadCfg);
-            final boolean keepsPreviousPayloadRegionMapped = QueueMappingConfigs.keepsPreviousRegionMapped(payloadCfg);
 
             @Override
             public int appenderId() {
@@ -110,18 +103,13 @@ interface AppenderMappings extends Closeable {
             }
 
             @Override
-            public ElasticMapping header() {
+            public DynamicMutableMapping header() {
                 return header;
             }
 
             @Override
-            public ElasticMapping payload() {
+            public DynamicMutableMapping payload() {
                 return payload;
-            }
-
-            @Override
-            public boolean keepsPreviousPayloadRegionMapped() {
-                return keepsPreviousPayloadRegionMapped;
             }
 
             @Override
@@ -139,7 +127,7 @@ interface AppenderMappings extends Closeable {
                 if (!isClosed()) {
                     header.close();
                     payload.close();
-                    idPool.release(appenderId);
+                    metaFile.releaseAppenderId(appenderId);
                 }
             }
 

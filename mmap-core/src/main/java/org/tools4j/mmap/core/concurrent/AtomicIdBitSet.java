@@ -23,16 +23,18 @@
  */
 package org.tools4j.mmap.core.concurrent;
 
+import org.tools4j.mmap.core.buffer.MemoryBuffer;
 import org.tools4j.mmap.core.buffer.MemoryBuffers;
 import org.tools4j.mmap.core.buffer.MutableMemoryBuffer;
 
 import static java.util.Objects.requireNonNull;
 
 /**
- * Lock-free bit set of IDs in a {@link MutableMemoryBuffer}, acquiring the lowest free ID with compare-and-set. The
- * buffer can be a mapped file shared across processes, as used by the appender ID pool of a queue, or memory
- * {@linkplain #allocate(int) allocated} for use within this process. Bit sets with different max IDs may share a
- * buffer, each acquiring only IDs below its own max.
+ * Lock-free bit set of IDs in a {@link MutableMemoryBuffer}, acquiring the lowest free ID with an atomic bitwise OR
+ * and releasing an ID with an atomic bitwise AND: changes of other IDs in the same word make no operation retry, and
+ * acquiring retries only if another thread took the same ID first. The buffer can be a mapped file shared across
+ * processes, as used by the appender ID pool of a queue, or memory {@linkplain #allocate(int) allocated} for use
+ * within this process. Bit sets with different max IDs may share a buffer, each acquiring only IDs below its own max.
  */
 public final class AtomicIdBitSet {
     /** Returned by {@link #acquire()} if no ID is free */
@@ -52,6 +54,14 @@ public final class AtomicIdBitSet {
      * @throws IllegalArgumentException if maxIds is not positive or the buffer is too small
      */
     public AtomicIdBitSet(final MutableMemoryBuffer buffer, final int maxIds) {
+        validate(buffer, maxIds);
+        this.buffer = requireNonNull(buffer);
+        this.maxIds = maxIds;
+        this.lastWordIndex = (maxIds - 1) / Long.SIZE * Long.BYTES;
+        this.lastWordMask = lastWordMask(maxIds);
+    }
+
+    private static void validate(final MemoryBuffer buffer, final int maxIds) {
         if (maxIds < 1) {
             throw new IllegalArgumentException("Max IDs must be positive but was " + maxIds);
         }
@@ -59,11 +69,12 @@ public final class AtomicIdBitSet {
             throw new IllegalArgumentException("Buffer capacity " + buffer.capacity() + " is too small for " +
                     maxIds + " IDs, at least " + bytes(maxIds) + " bytes are required");
         }
-        this.buffer = requireNonNull(buffer);
-        this.maxIds = maxIds;
-        this.lastWordIndex = (maxIds - 1) / Long.SIZE * Long.BYTES;
-        final int lastWordIds = maxIds - lastWordIndex / Long.BYTES * Long.SIZE;
-        this.lastWordMask = -1L >>> (Long.SIZE - lastWordIds);
+    }
+
+    /** Returns the mask of the IDs below max IDs in the last word */
+    private static long lastWordMask(final int maxIds) {
+        final int lastWordIds = maxIds - (maxIds - 1) / Long.SIZE * Long.SIZE;
+        return -1L >>> (Long.SIZE - lastWordIds);
     }
 
     /**
@@ -74,7 +85,7 @@ public final class AtomicIdBitSet {
      * @return a new bit set with no acquired IDs
      */
     public static AtomicIdBitSet allocate(final int maxIds) {
-        return new AtomicIdBitSet(MemoryBuffers.allocate(bytes(Math.max(1, maxIds))), maxIds);
+        return new AtomicIdBitSet(MemoryBuffers.allocateHeap(bytes(Math.max(1, maxIds))), maxIds);
     }
 
     /**
@@ -104,14 +115,12 @@ public final class AtomicIdBitSet {
     public int acquire() {
         for (int index = 0; index <= lastWordIndex; index += Long.BYTES) {
             final long idMask = index == lastWordIndex ? lastWordMask : -1L;
-            long idBitSet;
             long idBit;
-            do {
-                idBitSet = buffer.getLongAcquire(index);
-                idBit = Long.lowestOneBit(~idBitSet & idMask);
-            } while (idBit != 0 && !buffer.compareAndSetLong(index, idBitSet, idBitSet | idBit));
-            if (idBit != 0) {
-                return index / Long.BYTES * Long.SIZE + Long.numberOfTrailingZeros(idBit);
+            while ((idBit = Long.lowestOneBit(~buffer.getLongAcquire(index) & idMask)) != 0) {
+                final boolean acquired = (buffer.getAndBitwiseOrLong(index, idBit) & idBit) == 0;
+                if (acquired) {
+                    return index / Long.BYTES * Long.SIZE + Long.numberOfTrailingZeros(idBit);
+                }
             }
         }
         return NO_ID;
@@ -129,14 +138,38 @@ public final class AtomicIdBitSet {
             throw new IllegalArgumentException("Invalid ID: " + id);
         }
         final int index = (id / Long.SIZE) * Long.BYTES;
-        final long mask = ~(1L << id);
-        long curBitSet;
-        long newBitSet;
-        do {
-            curBitSet = buffer.getLongAcquire(index);
-            newBitSet = curBitSet & mask;
-        } while (curBitSet != newBitSet && !buffer.compareAndSetLong(index, curBitSet, newBitSet));
-        return curBitSet != newBitSet;
+        final long idBit = 1L << id;
+        return (buffer.getAndBitwiseAndLong(index, ~idBit) & idBit) != 0;
+    }
+
+    /**
+     * Returns the IDs acquired in the given buffer of a bit set, reading each word once, without the access a bit set
+     * needs to acquire and release IDs, for instance from a read-only mapping of a bit set in a file. Allocates a copy
+     * of the words and the result, once per call, not for a hot path.
+     *
+     * @param buffer the buffer of a bit set with at least {@link #bytes(int) bytes(maxIds)} bytes, supporting ordered
+     *               access, i.e. direct memory aligned to 8 bytes or {@code long[]}-backed heap memory
+     * @param maxIds the max IDs, only IDs below this value are returned
+     * @return the acquired IDs, in ascending order
+     * @throws IllegalArgumentException if maxIds is not positive or the buffer is too small
+     */
+    public static int[] acquiredIds(final MemoryBuffer buffer, final int maxIds) {
+        validate(buffer, maxIds);
+        final long[] words = new long[bytes(maxIds) / Long.BYTES];
+        int count = 0;
+        for (int word = 0; word < words.length; word++) {
+            final long idMask = word == words.length - 1 ? lastWordMask(maxIds) : -1L;
+            words[word] = buffer.getLongAcquire(word * Long.BYTES) & idMask;
+            count += Long.bitCount(words[word]);
+        }
+        final int[] ids = new int[count];
+        int next = 0;
+        for (int word = 0; word < words.length; word++) {
+            for (long bits = words[word]; bits != 0; bits &= bits - 1) {
+                ids[next++] = word * Long.SIZE + Long.numberOfTrailingZeros(bits);
+            }
+        }
+        return ids;
     }
 
     /**

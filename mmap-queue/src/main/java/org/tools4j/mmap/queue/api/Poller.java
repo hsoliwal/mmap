@@ -27,8 +27,11 @@ import org.tools4j.mmap.core.base.Closeable;
 
 /**
  * Poller for sequential retrieval of {@link Queue} entries with callback to an {@link EntryHandler}.
+ * <p>
+ * Not thread-safe: a poller is used and closed by one thread at a time, a thread taking it over only after a
+ * happens-before edge with the previous one; see {@link Queue#close()} for closing it with its queue.
  */
-public interface Poller extends Closeable {
+public interface Poller extends DurabilityStatus, Closeable {
     /** No entry was polled but the cursor was moved towards {@link #nextIndex()}, or the next index was resolved */
     int CURSOR_MOVED = 2;
     /** An entry was polled */
@@ -42,23 +45,29 @@ public interface Poller extends Closeable {
     /** The cursor has been moved backwards and has moved past the first entry (use seek method to resume) */
     int BEFORE_FIRST = -3;
     /**
+     * The queue has not been opened yet because it waits for recovery by a writer: it was not clean when the queue
+     * instance opened it for reading, after a crash of a writer, and no writer was alive to have recovered it; see
+     * {@link org.tools4j.mmap.queue.api.SyncState#RECOVERY_PENDING SyncState.RECOVERY_PENDING}
+     */
+    int PENDING_RECOVERY = -4;
+    /**
      * The {@link EntryHandler} threw an exception while processing an entry; the cursor stays on the entry and the
      * next poll delivers it again
      */
-    int HANDLER_ERROR = -4;
+    int HANDLER_ERROR = -5;
     /** An unknown (usually fatal) error occurred, for instance due to a corrupted data file; the cursor is not moved */
-    int UNKNOWN_ERROR = -5;
+    int UNKNOWN_ERROR = -6;
     /** The poller or the underlying queue has been closed */
-    int CLOSED = -6;
+    int CLOSED = -7;
 
     /**
      * Polls the queue and invokes the entry handler if one is available.
      *
      * @param entryHandler entry handler callback invoked if an entry is present
      * @return  a positive value if an entry was polled or if the entry cursor was moved,
-     *          zero if not polled or moved, and negative if queue is not yet open, closed, if the cursor has been
-     *          moved before the first entry or past {@link Index#MAX}, if the entry handler threw an exception, or if
-     *          an unexpected error occurred (see constants defined in this class)
+     *          zero if not polled or moved, and negative if queue is not yet open or waits for recovery, closed, if
+     *          the cursor has been moved before the first entry or past {@link Index#MAX}, if the entry handler threw
+     *          an exception, or if an unexpected error occurred (see constants defined in this class)
      */
     int poll(EntryHandler entryHandler);
 
@@ -131,4 +140,12 @@ public interface Poller extends Closeable {
      * @see #seekEnd()
      */
     void seek(long index);
+
+    /**
+     * Returns true if this poller reads durable entries only, those up to the {@linkplain #durableIndex() durable index},
+     * as {@linkplain org.tools4j.mmap.queue.config.ReaderConfig#durableOnly() configured}.
+     *
+     * @return true if this poller reads durable entries only
+     */
+    boolean durableOnly();
 }

@@ -27,6 +27,7 @@ import org.tools4j.mmap.core.idle.Idler;
 import org.tools4j.mmap.mapping.api.AsyncRuntime;
 import org.tools4j.mmap.mapping.impl.AsyncUnmappingConfiguratorImpl;
 
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /**
@@ -45,6 +46,17 @@ public interface AsyncUnmappingConfigurator extends AsyncUnmappingConfig {
      * @throws IllegalArgumentException if cache size is neither zero nor a power of two
      */
     AsyncUnmappingConfigurator unmappingCacheSize(int cacheSize);
+
+    /**
+     * Sets the close timeout: the time closing a region mapper waits for its unmapping task to stop.
+     *
+     * @param timeout the close timeout, positive
+     * @param unit    the unit of the timeout
+     * @return this configurator for method chaining
+     * @throws IllegalArgumentException if the timeout is not positive
+     * @see #closeTimeoutNanos()
+     */
+    AsyncUnmappingConfigurator closeTimeout(long timeout, TimeUnit unit);
 
     /**
      * Sets the runtime to perform unmapping operations for all region mappers created with this configuration.
@@ -76,24 +88,12 @@ public interface AsyncUnmappingConfigurator extends AsyncUnmappingConfig {
 
     /**
      * Configures a new runtime for every region mapper created with this configuration, all of them using the given
-     * idler instance. The runtimes stop automatically when their last region mapper is closed.
-     * <p>
-     * Note that the same idler instance is used by all runtimes; use
-     * {@link #unmappingRuntimeUsing(Supplier)} instead for idlers that hold state.
+     * idler. The runtimes stop automatically when their last region mapper is closed.
      *
      * @param idler the idler used by all runtimes
      * @return this configurator for method chaining
      */
     AsyncUnmappingConfigurator unmappingRuntimeUsing(Idler idler);
-
-    /**
-     * Configures a new runtime for every region mapper created with this configuration, each with an idler
-     * obtained from the given supplier. The runtimes stop automatically when their last region mapper is closed.
-     *
-     * @param idler the supplier of an idler for every new runtime
-     * @return this configurator for method chaining
-     */
-    AsyncUnmappingConfigurator unmappingRuntimeUsing(Supplier<? extends Idler> idler);
 
     /**
      * Resets all values set on this configurator, so that values are again taken from the defaults this configurator

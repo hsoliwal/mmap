@@ -26,34 +26,40 @@ package org.tools4j.mmap.queue.impl;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.tools4j.mmap.core.base.ErrorListener;
 import org.tools4j.mmap.core.base.LifecycleListener;
-import org.tools4j.mmap.mapping.api.ElasticMapping;
+import org.tools4j.mmap.mapping.api.DynamicMapping;
 import org.tools4j.mmap.mapping.api.OpenMode;
+import org.tools4j.mmap.mapping.config.MappingConfigurations;
 import org.tools4j.mmap.queue.api.Appender;
 import org.tools4j.mmap.queue.api.Queue;
 import org.tools4j.mmap.queue.config.IndexReaderConfig;
 import org.tools4j.mmap.queue.config.QueueConfig;
+import org.tools4j.mmap.queue.config.QueueConfigurations;
 import org.tools4j.mmap.queue.config.ReaderConfig;
 
 import java.io.File;
 import java.nio.file.Path;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Unit test for {@link EagerReaderMappings} created through {@link ReaderMappings} for open modes other than
- * {@link OpenMode#READ_ONLY_LAZY READ_ONLY_LAZY}.
+ * {@link OpenMode#READ_ONLY_LAZY READ_ONLY_LAZY}, or for those while recovery is not pending.
  */
 class EagerReaderMappingsTest {
 
+    /** The configuration in effect, with the payload overlap chosen as in a stored layout */
     private static final QueueConfig CONFIG = QueueConfig.configure()
+            .payloadOverlapSize(MappingConfigurations.OVERLAP_SIZE_DEFAULT)
             .lifecycleListener(LifecycleListener.NO_OP)
             .errorListener(ErrorListener.NO_OP)
             .toImmutableQueueConfig();
@@ -66,12 +72,17 @@ class EagerReaderMappingsTest {
     }
 
     private ReaderMappings readerMappings(final OpenMode openMode) {
-        return ReaderMappings.create(new QueueFiles(queueFile()), openMode, () -> CONFIG,
+        return ReaderMappings.create(new QueueFiles(queueFile()), openMode, () -> CONFIG, () -> false,
                 ReaderConfig.configurePoller());
     }
 
+    static Stream<OpenMode> openModesOtherThanReadOnlyLazy() {
+        return Stream.of(OpenMode.READ_ONLY, OpenMode.READ_WRITE, OpenMode.CREATE, OpenMode.OPEN_OR_CREATE,
+                OpenMode.RECREATE);
+    }
+
     @ParameterizedTest
-    @EnumSource(value = OpenMode.class, mode = EnumSource.Mode.EXCLUDE, names = "READ_ONLY_LAZY")
+    @MethodSource("openModesOtherThanReadOnlyLazy")
     void eagerMappingsAreCreatedForOpenModesOtherThanReadOnlyLazy(final OpenMode openMode) {
         try (final ReaderMappings mappings = readerMappings(openMode)) {
             assertInstanceOf(EagerReaderMappings.class, mappings);
@@ -81,14 +92,24 @@ class EagerReaderMappingsTest {
     @Test
     void eagerMappingsRequireQueueToExist() {
         assertThrows(IllegalStateException.class, () -> ReaderMappings.create(new QueueFiles(queueFile()),
-                OpenMode.READ_ONLY, () -> null, ReaderConfig.configurePoller()));
+                OpenMode.READ_ONLY, () -> null, () -> false, ReaderConfig.configurePoller()));
+    }
+
+    @Test
+    void lazyMappingsWhileRecoveryIsPending() {
+        try (final ReaderMappings mappings = ReaderMappings.create(new QueueFiles(queueFile()), OpenMode.READ_ONLY,
+                () -> null, () -> true, ReaderConfig.configurePoller())) {
+            assertInstanceOf(LazyReaderMappings.class, mappings);
+            assertTrue(mappings.recoveryPending());
+            assertNull(mappings.header());
+        }
     }
 
     @Test
     void headerExistsRightAwayAndMovesOnceHeaderFileExists() {
         try (final Queue queue = Queue.open(queueFile(), OpenMode.CREATE, CONFIG);
              final ReaderMappings mappings = readerMappings(OpenMode.READ_ONLY)) {
-            final ElasticMapping header = mappings.header();
+            final DynamicMapping header = mappings.header();
             assertSame(header, mappings.header());
             assertFalse(header.moveTo(0), "header file does not exist yet");
             try (final Appender ignored = queue.createAppender()) {
@@ -105,7 +126,7 @@ class EagerReaderMappingsTest {
              final ReaderMappings mappings = readerMappings(OpenMode.READ_ONLY)) {
             appender0.append(new byte[8]);
             appender1.append(new byte[8]);
-            final ElasticMapping payload = mappings.payload(0);
+            final DynamicMapping payload = mappings.payload(0);
             assertSame(payload, mappings.payload(0));
             assertNotSame(payload, mappings.payload(1));
         }
@@ -124,8 +145,8 @@ class EagerReaderMappingsTest {
              final Appender appender = queue.createAppender()) {
             appender.append(new byte[8]);
             final ReaderMappings mappings = readerMappings(OpenMode.READ_ONLY);
-            final ElasticMapping header = mappings.header();
-            final ElasticMapping payload = mappings.payload(0);
+            final DynamicMapping header = mappings.header();
+            final DynamicMapping payload = mappings.payload(0);
             mappings.close();
             assertTrue(mappings.isClosed());
             assertTrue(header.isClosed());
@@ -138,7 +159,7 @@ class EagerReaderMappingsTest {
     @Test
     void indexReaderMappingsHaveNoPayload() {
         try (final ReaderMappings mappings = ReaderMappings.create(new QueueFiles(queueFile()), OpenMode.READ_ONLY,
-                () -> CONFIG, IndexReaderConfig.configure())) {
+                () -> CONFIG, () -> false, IndexReaderConfig.configure())) {
             assertInstanceOf(EagerReaderMappings.class, mappings);
             assertThrows(UnsupportedOperationException.class, () -> mappings.payload(0));
         }

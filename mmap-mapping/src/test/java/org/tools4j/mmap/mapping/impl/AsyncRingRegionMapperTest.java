@@ -34,10 +34,11 @@ import org.mockito.verification.VerificationMode;
 import org.tools4j.mmap.core.base.LifecycleListener;
 import org.tools4j.mmap.core.buffer.MemoryBuffers;
 import org.tools4j.mmap.core.buffer.MutableMemoryBuffer;
+import org.tools4j.mmap.mapping.unsafe.MappingMode;
 import org.tools4j.mmap.mapping.api.AsyncRuntime.Recurring;
 import org.tools4j.mmap.mapping.api.AsyncRuntime;
-import org.tools4j.mmap.mapping.api.ElasticMapping;
-import org.tools4j.mmap.mapping.api.Mappings;
+import org.tools4j.mmap.mapping.api.DynamicMapping;
+import org.tools4j.mmap.mapping.api.RegionMetrics;
 import org.tools4j.mmap.mapping.unsafe.FileMapper;
 import org.tools4j.mmap.mapping.unsafe.RegionMapper;
 import org.tools4j.mmap.mapping.unsafe.RegionMappers;
@@ -48,7 +49,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -57,6 +57,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.when;
 import static org.tools4j.mmap.mapping.api.NullValues.NULL_ADDRESS;
+import static org.tools4j.mmap.mapping.unsafe.MappingMode.MAP_OR_CREATE;
 
 /**
  * Unit test for {@link org.tools4j.mmap.mapping.unsafe.AsyncRunAheadRegionMapper AsyncRunAheadRegionMapper}, created
@@ -78,6 +79,7 @@ public class AsyncRingRegionMapperTest {
     private final List<Recurring> asyncRecurringList = new CopyOnWriteArrayList<>();
 
     private final int regionSize = (int)Constants.REGION_SIZE_GRANULARITY;
+    private final RegionMetrics regionMetrics = new RegionMetricsImpl(regionSize, 0);
     private final int cacheSize = 4;
     private final int lruCacheSize = 0;
     private final int regionsToMapAhead = 1;
@@ -98,8 +100,10 @@ public class AsyncRingRegionMapperTest {
             asyncRecurringList.remove(invocation.getArgument(0));
             return null;
         }).when(asyncRuntime).deregister(any());
+        //the runtime runs while the test or invoker thread executes its tasks
+        when(asyncRuntime.isRunning()).thenReturn(true);
         final MutableMemoryBuffer data = MemoryBuffers.allocateDirect(MAX_DATA_LENGTH);
-        when(fileMapper.map(anyLong(), eq(regionSize), anyBoolean())).thenAnswer(invocation -> {
+        when(fileMapper.map(anyLong(), eq(regionSize), any(MappingMode.class))).thenAnswer(invocation -> {
             final long position = invocation.getArgument(0);
             if (position < 0 || position >= MAX_DATA_LENGTH || (position % regionSize) != 0) {
                 return NULL_ADDRESS;
@@ -114,7 +118,7 @@ public class AsyncRingRegionMapperTest {
             return null;
         }).when(fileMapper).close();
         regionMapper = new LoggingRegionMapper(RegionMappers.createAsyncRunAheadRegionMapper(
-                new LoggingFileMapper(fileMapper), regionSize, cacheSize, lruCacheSize, deferUnmap,
+                new LoggingFileMapper(fileMapper), regionMetrics, cacheSize, lruCacheSize, deferUnmap,
                 asyncRuntime, regionsToMapAhead, mapAheadCacheSize, asyncRuntime, unmapCacheSize,
                 LifecycleListener.NO_OP
         ));
@@ -135,44 +139,44 @@ public class AsyncRingRegionMapperTest {
         final long position = 456;
         final int offsetInRegion = (int) (position % regionSize);
         final long regionStartPosition = position - offsetInRegion;
-        final ElasticMapping mapping = Mappings.elasticMapping(regionMapper, true);
+        final DynamicMapping mapping = new DynamicMappingImpl(regionMapper, true);
 
         //when: move to position
         mapping.moveTo(regionStartPosition);
         asyncRecurringList.forEach(Recurring::execute);
 
         //then: mapped
-        inOrder.verify(fileMapper, once()).map(eq(regionStartPosition), eq(regionSize), anyBoolean());
+        inOrder.verify(fileMapper, once()).map(eq(regionStartPosition), eq(regionSize), any(MappingMode.class));
 
         //and: mapped ahead
         for (int i = 0; i < regionsToMapAhead; i++) {
             final long regionPosition = regionStartPosition + (i + 1) * regionSize;
-            inOrder.verify(fileMapper, once()).map(eq(regionPosition), eq(regionSize), anyBoolean());
+            inOrder.verify(fileMapper, once()).map(eq(regionPosition), eq(regionSize), any(MappingMode.class));
         }
 
         //when: move to same position
         mapping.moveTo(position);
 
         //then
-        inOrder.verify(fileMapper, never()).map(eq(regionStartPosition), eq(regionSize), anyBoolean());
-        assertEquals(offsetInRegion, mapping.regionOffset());
+        inOrder.verify(fileMapper, never()).map(eq(regionStartPosition), eq(regionSize), any(MappingMode.class));
+        assertEquals(position, mapping.position());
         assertEquals(regionSize - offsetInRegion, mapping.bytesAvailable());
 
         //when: move again within the same region
         final int offset = 4;
-        mapping.moveToCurrentRegion(offset);
+        mapping.moveTo(regionStartPosition + offset, DynamicMapping.STRETCH_LENGTH);
 
         //then
-        inOrder.verify(fileMapper, never()).map(anyLong(), anyInt(), anyBoolean());
-        assertEquals(offset, mapping.regionOffset());
+        inOrder.verify(fileMapper, never()).map(anyLong(), anyInt(), any(MappingMode.class));
+        assertEquals(regionStartPosition + offset, mapping.position());
         assertEquals(regionSize - offset, mapping.bytesAvailable());
 
         //when - wrap again at region start
-        mapping.moveTo(regionStartPosition);
+        mapping.moveTo(regionStartPosition, DynamicMapping.STRETCH_LENGTH);
 
         //then
-        inOrder.verify(fileMapper, never()).map(anyLong(), anyInt(), anyBoolean());
-        assertEquals(0, mapping.regionOffset());
+        inOrder.verify(fileMapper, never()).map(anyLong(), anyInt(), any(MappingMode.class));
+        assertEquals(regionStartPosition, mapping.position());
         assertEquals(regionSize, mapping.bytesAvailable());
 
         //when: close
@@ -196,30 +200,30 @@ public class AsyncRingRegionMapperTest {
         final long position = 123;
         final int offsetInRegion = (int) (position % regionSize);
         final long regionStartPosition = position - offsetInRegion;
-        final ElasticMapping mapping = Mappings.elasticMapping(regionMapper, true);
+        final DynamicMapping mapping = new DynamicMappingImpl(regionMapper, true);
 
         //when: map ahead
-        regionMapper.map(regionStartPosition);
+        regionMapper.map(regionStartPosition, MAP_OR_CREATE);
         asyncRecurringList.forEach(Recurring::execute);
 
         //then
-        inOrder.verify(fileMapper, once()).map(eq(regionStartPosition), eq(regionSize), anyBoolean());
+        inOrder.verify(fileMapper, once()).map(eq(regionStartPosition), eq(regionSize), any(MappingMode.class));
         for (int i = 0; i < regionsToMapAhead; i++) {
             final long regionPosition = regionStartPosition + (i + 1) * regionSize;
-            inOrder.verify(fileMapper, once()).map(eq(regionPosition), eq(regionSize), anyBoolean());
+            inOrder.verify(fileMapper, once()).map(eq(regionPosition), eq(regionSize), any(MappingMode.class));
         }
 
         //when
         mapping.moveTo(position);
 
         //then
-        inOrder.verify(fileMapper, never()).map(eq(regionStartPosition), eq(regionSize), anyBoolean());
+        inOrder.verify(fileMapper, never()).map(eq(regionStartPosition), eq(regionSize), any(MappingMode.class));
 
         //when - map again within the same region and check if had been mapped
-        mapping.moveToCurrentRegion(0);
+        mapping.moveTo(regionStartPosition);
 
         //then
-        inOrder.verify(fileMapper, never()).map(anyLong(), anyInt(), anyBoolean());
+        inOrder.verify(fileMapper, never()).map(anyLong(), anyInt(), any(MappingMode.class));
 
         //when - close to unmap
         long address = mapping.buffer().address();
@@ -251,30 +255,30 @@ public class AsyncRingRegionMapperTest {
         final long position = regionSize + 123;
         final int offsetInRegion = (int) (position % regionSize);
         final long regionStartPosition = position - offsetInRegion;
-        final ElasticMapping mapping = Mappings.elasticMapping(regionMapper, true);
+        final DynamicMapping mapping = new DynamicMappingImpl(regionMapper, true);
 
         //when
         mapping.moveTo(position);
         asyncRecurringList.forEach(Recurring::execute);
 
         //then
-        inOrder.verify(fileMapper, once()).map(eq(regionStartPosition), eq(regionSize), anyBoolean());
+        inOrder.verify(fileMapper, once()).map(eq(regionStartPosition), eq(regionSize), any(MappingMode.class));
         inOrder.verify(fileMapper, never()).unmap(anyLong(), anyLong(), anyInt());
 
         //and: map ahead, but backwards as position start is >0
         long regionPosition = regionStartPosition;
         for (int i = 0; i < regionsToMapAhead && regionPosition >= 0; i++) {
             regionPosition -= regionSize;
-            inOrder.verify(fileMapper, once()).map(eq(regionPosition), eq(regionSize), anyBoolean());
+            inOrder.verify(fileMapper, once()).map(eq(regionPosition), eq(regionSize), any(MappingMode.class));
         }
         inOrder.verifyNoMoreInteractions();
 
         //when - map previous region, already mapped
-        mapping.moveToPreviousRegion();
+        mapping.moveTo(regionStartPosition - regionSize);
         asyncRecurringList.forEach(Recurring::execute);
 
         //then
-        inOrder.verify(fileMapper, never()).map(anyLong(), anyInt(), anyBoolean());
+        inOrder.verify(fileMapper, never()).map(anyLong(), anyInt(), any(MappingMode.class));
         inOrder.verify(fileMapper, never()).unmap(anyLong(), anyLong(), anyInt());
     }
 

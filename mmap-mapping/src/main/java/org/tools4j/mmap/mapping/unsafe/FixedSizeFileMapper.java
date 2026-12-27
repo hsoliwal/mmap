@@ -27,6 +27,7 @@ import org.tools4j.mmap.core.base.Describable;
 import org.tools4j.mmap.core.base.ErrorListener;
 import org.tools4j.mmap.core.base.LifecycleListener;
 import org.tools4j.mmap.core.config.CoreConfigurations;
+import org.tools4j.mmap.core.internal.FileChannels;
 import org.tools4j.mmap.core.unsafe.Unsafe;
 import org.tools4j.mmap.mapping.api.AccessMode;
 import org.tools4j.mmap.mapping.api.FileInitialiser;
@@ -51,7 +52,7 @@ public class FixedSizeFileMapper implements FileMapper, Describable {
     private final File file;
     private final long fileSize;
     private final AccessMode accessMode;
-    private final FileChannelProvider fileChannelProvider;
+    private final FileHandle fileHandle;
     private final PreToucher preToucher;
 
     public FixedSizeFileMapper(final File file, 
@@ -68,13 +69,39 @@ public class FixedSizeFileMapper implements FileMapper, Describable {
                                final FileInitialiser fileInitialiser,
                                final LifecycleListener lifecycleListener,
                                final ErrorListener errorListener) {
+        this(file, FileHandle.lockFileFor(accessMode, file), fileSize, accessMode, fileInitialiser, lifecycleListener,
+                errorListener);
+    }
+
+    /**
+     * Constructor for a file guarded by the given lock file, the one of its stream if it is a rolling file.
+     *
+     * @param file              the file
+     * @param lockFile          the lock file guarding the file, ignored in read-only mode; null for a writable file
+     *                          that exists with at least the file size already, which is then never created,
+     *                          initialised or extended, so that no lock file is created for it
+     * @param fileSize          the file size
+     * @param accessMode        the access mode
+     * @param fileInitialiser   the file initialiser
+     * @param lifecycleListener the lifecycle listener
+     * @param errorListener     the error listener
+     */
+    public FixedSizeFileMapper(final File file,
+                               final File lockFile,
+                               final long fileSize,
+                               final AccessMode accessMode,
+                               final FileInitialiser fileInitialiser,
+                               final LifecycleListener lifecycleListener,
+                               final ErrorListener errorListener) {
         this.file = requireNonNull(file);
         this.fileSize = fileSize;
         this.accessMode = requireNonNull(accessMode);
-        this.preToucher = new PreToucher();
-        this.fileChannelProvider = new FileChannelProvider(this, accessMode, file, fileInitialiser, fileSize,
+        this.preToucher = new PreToucher(this, file, accessMode != AccessMode.READ_ONLY,
+                MappingConfigurations.defaultPreTouchMode(), errorListener);
+        this.fileHandle = new FileHandle(this, accessMode, file, lockFile, fileInitialiser, fileSize,
+                MappingConfigurations.defaultZeroFillMode(),
                 lifecycleListener, errorListener);
-        init();
+        fileHandle.ensureOpen();
     }
 
     public File file() {
@@ -96,20 +123,23 @@ public class FixedSizeFileMapper implements FileMapper, Describable {
     }
 
     @Override
-    public long map(final long position, final int length, final boolean preTouch) {
+    public long map(final long position, final int length, final MappingMode mode) {
         assert position >= 0;
         assert length >= 0;
         if (position + length > fileSize) {
+            if (mode == MappingMode.MAP_IF_EXISTS && accessMode != AccessMode.READ_ONLY) {
+                return NULL_ADDRESS;
+            }
             throw new IllegalArgumentException("Attempt to map [" + position + ", " + (position + length - 1) + "] " +
                     "exceeds fixed file size " + fileSize + " for file " + file);
         }
-        //NOTE: relying on fileChannelProvider's closed check
-        final FileChannel channel = fileChannelProvider.get();
+        //NOTE: relying on fileHandle's closed check
+        final FileChannel channel = fileHandle.channel();
         if (channel == null) {
             throw new IllegalStateException("Failed to open file channel for file " + file);
         }
         final long address = FileChannels.map(channel, accessMode.mapMode(), position, length);
-        if (preTouch && accessMode != AccessMode.READ_ONLY) {//pre-touching writes, which a read-only mapping must not
+        if (mode == MappingMode.MAP_AND_TOUCH) {
             preToucher.preTouch(position, length, address);
         }
         return address;
@@ -123,17 +153,24 @@ public class FixedSizeFileMapper implements FileMapper, Describable {
         FileChannels.unmap(address, length);
     }
 
-    private void init() {
-        fileChannelProvider.get();
+    @Override
+    public void sync(final long position, final long address, final int offset, final int length) {
+        assert position >= 0;
+        validateNotClosed(this);
+        final FileChannel channel = fileHandle.channel();
+        if (channel == null) {
+            throw new IllegalStateException("Failed to open file channel for file " + file);
+        }
+        FileChannels.force(channel, address + offset, length);
     }
 
     public boolean isClosed() {
-        return fileChannelProvider.isClosed();
+        return fileHandle.isClosed();
     }
 
     @Override
     public void close() {
-        fileChannelProvider.closeIfNeeded();
+        fileHandle.closeIfOpened();
     }
 
     @Override

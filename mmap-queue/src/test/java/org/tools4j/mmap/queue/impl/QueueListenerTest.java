@@ -107,10 +107,10 @@ class QueueListenerTest {
         }
 
         assertThat(events).containsSubsequence(
-                "Opened AppenderIdPool", "Opened QueueImpl",
+                "Opened QueueMetaFile", "Opened QueueImpl",
                 "Opened AppenderImpl", "Closed AppenderImpl",
                 "Opened PollerImpl", "Closed PollerImpl",
-                "Closed AppenderIdPool", "Closed QueueImpl");
+                "Closed QueueMetaFile", "Closed QueueImpl");
         assertThat(count("Error PollerImpl: Unexpected exception thrown by entry handler: handler failure"))
                 .as("every error is reported to the listener").isEqualTo(3);
         assertThat(count("Opened ReadOnlyFileMapper")).isEqualTo(count("Closed ReadOnlyFileMapper")).isPositive();
@@ -133,6 +133,7 @@ class QueueListenerTest {
         final int regionSize = (int) REGION_SIZE_GRANULARITY;
         final QueueConfig config = config()
                 .payloadRegionSize(regionSize)
+                .payloadOverlapSize(regionSize)
                 .minPayloadFileSize(0)
                 .maxPayloadFileSize(regionSize)
                 .rollPayloadFiles(true)

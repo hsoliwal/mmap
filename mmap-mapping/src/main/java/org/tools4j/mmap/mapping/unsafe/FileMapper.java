@@ -29,6 +29,8 @@ import org.tools4j.mmap.mapping.api.AccessMode;
 
 import java.io.UncheckedIOException;
 
+import static org.tools4j.mmap.mapping.api.NullValues.NULL_POSITION;
+
 /**
  * Maps a file to specified position and length.
  * Various implementations may work with single of multiple files
@@ -49,24 +51,24 @@ public interface FileMapper extends Closeable {
      * @param position absolute position, a multiple of
      *                 {@link org.tools4j.mmap.mapping.impl.Constants#REGION_SIZE_GRANULARITY REGION_SIZE_GRANULARITY}
      * @param length region length
-     * @param preTouch true to pre-touch the region if this mapper writes (read-write mappers touch every page the
-     *                 first time a position is mapped, so that it faults in writable and its file blocks are
-     *                 allocated); pass true only when mapping ahead on a thread other than the one using the region,
-     *                 as pre-touching on the using thread only bunches the page faults it would take anyway into one
-     *                 stall
+     * @param mode     whether the file may be created or extended, and whether the pages are pre-touched;
+     *                 read-only mappers map only what exists, and pre-touch only through {@code madvise}
      * @return positive value if address has been mapped, or {@code NULL_ADDRESS} if the region is not available yet,
-     *         for instance because a read-only file does not exist or is not long enough yet
-     * @throws IllegalArgumentException if the region exceeds the {@link #mappingLimit() mapping limit}, or if the
-     *                                  length is invalid for this mapper
+     *         for instance because a read-only file does not exist or is not long enough yet, or because the region
+     *         does not exist yet and the mode is {@link MappingMode#MAP_IF_EXISTS}
+     * @throws IllegalArgumentException if the region exceeds the {@link #mappingLimit() mapping limit} unless the mode
+     *                                  is {@link MappingMode#MAP_IF_EXISTS}, or if the length is invalid for this
+     *                                  mapper
      * @throws IllegalStateException if this mapper is closed, or if the file cannot be opened or extended
      * @throws UncheckedIOException if creating, opening, initialising, extending or mapping the file fails
      *                                      with an I/O error
      */
-    long map(long position, int length, boolean preTouch);
+    long map(long position, int length, MappingMode mode);
 
     /**
-     * Returns the mapping limit, the maximum end position (exclusive) of any mapping: {@link #map(long, int) mapping}
-     * a region whose position plus length exceeds this limit is illegal.
+     * Returns the mapping limit, the maximum end position (exclusive) of any mapping:
+     * {@link #map(long, int, MappingMode) mapping} a region whose position plus length exceeds this limit is illegal,
+     * or yields {@code NULL_ADDRESS} with {@link MappingMode#MAP_IF_EXISTS}.
      *
      * @return the mapping limit, or {@link Long#MAX_VALUE} if mapping positions are not limited
      */
@@ -83,6 +85,36 @@ public interface FileMapper extends Closeable {
      * @throws UncheckedIOException if unmapping fails with an I/O error
      */
     void unmap(long position, long address, int length);
+
+    /**
+     * Writes the modified pages in the given range of a mapping of this mapper to the storage device, and waits until
+     * they are written, through {@link org.tools4j.mmap.core.internal.FileChannels#force(java.nio.channels.FileChannel,
+     * long, long) FileChannels.force(..)}; does nothing for read-only mappers, whose mappings have no modified pages.
+     * The same thread safety applies as to {@link #map(long, int, MappingMode) map}.
+     *
+     * @param position the position of the mapping, as passed to {@link #map(long, int, MappingMode) map}, identifying
+     *                 the file of a rolling mapper
+     * @param address  the address of the mapping, as returned by {@link #map(long, int, MappingMode) map}
+     * @param offset   the offset of the range in the mapping
+     * @param length   the length of the range, not beyond the end of the mapping
+     * @throws IllegalStateException if this mapper is closed
+     * @throws UncheckedIOException if writing fails with an I/O error
+     */
+    void sync(long position, long address, int offset, int length);
+
+    /**
+     * Returns the position to continue syncing at after a region at the given position that does not exist: the start
+     * of the next file of a rolling mapper if the file of the position exists, the region lying beyond its end, and
+     * {@link org.tools4j.mmap.mapping.api.NullValues#NULL_POSITION NULL_POSITION} otherwise, nothing existing beyond the
+     * end of a file that does not roll, and syncing ending at a missing rolling file. Never creates a file.
+     *
+     * @param position the position of the region that does not exist
+     * @return the start position of the next file, or {@code NULL_POSITION} if there is nothing to continue syncing at
+     * @throws IllegalStateException if this mapper is closed
+     */
+    default long nextFilePosition(final long position) {
+        return NULL_POSITION;
+    }
 
     /**
      * Returns whether this file mapper is closed.

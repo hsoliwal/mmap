@@ -1,0 +1,61 @@
+name: linux-checks
+# Checks the kernel behaviour behind huge page support and pre-touching through madvise, see
+# etc/linux-checks/HugePageCheck.java; the report is in the job summary. Runs by hand, or on a push changing the checks.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'etc/linux-checks/**'
+      - 'mmap-perf/linux-perf*.sh'
+      - '.github/workflows/linux-checks.yml'
+      - '.github/scripts/notices.py'
+
+permissions:
+  contents: read
+
+jobs:
+  huge-pages:
+    name: Huge pages (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ['ubuntu-latest', 'ubuntu-24.04-arm']
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+      - name: Setup java
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'zulu'
+          java-version: '25'
+      - name: Mount hugetlbfs, tmpfs with transparent huge pages and xfs
+        run: |
+          command -v mkfs.xfs >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q xfsprogs; }
+          chmod +x etc/linux-checks/huge-pages.sh
+          sudo etc/linux-checks/huge-pages.sh setup 128
+      - name: Run checks
+        run: java --enable-native-access=ALL-UNNAMED etc/linux-checks/HugePageCheck.java run > huge-page-check.md
+      - name: Publish the report as annotations
+        # notices per section, readable through the API without a login, see .github/scripts/notices.py; printed by
+        # up to three steps, as GitHub keeps 10 notices per step
+        if: always()
+        run: |
+          cat huge-page-check.md
+          python3 .github/scripts/notices.py huge-page-check.md > notices.txt
+          echo "$(wc -l < notices.txt) notices"
+          sed -n 1,10p notices.txt
+      - name: Publish the report as annotations (2)
+        if: always()
+        run: sed -n 11,20p notices.txt
+      - name: Publish the report as annotations (3)
+        if: always()
+        run: sed -n 21,30p notices.txt
+      - name: Plan of mmap-perf/linux-perf.sh after its setup
+        # after the checks, as the setup resizes their mounts; the plan as a notice, like the report
+        if: always()
+        run: |
+          sudo mmap-perf/linux-perf-setup.sh setup
+          mmap-perf/linux-perf.sh run --dry-run hugepages sync-cost sync-latency zerofill checksums chronicle \
+            | tee plan.txt
+          echo "::notice title=linux-perf.sh plan::$(sed -e 's/%/%25/g' plan.txt | sed -e ':a;N;$!ba;s/\n/%0A/g')"

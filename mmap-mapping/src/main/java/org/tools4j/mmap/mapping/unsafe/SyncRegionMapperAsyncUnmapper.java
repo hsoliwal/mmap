@@ -23,24 +23,29 @@
  */
 package org.tools4j.mmap.mapping.unsafe;
 
+import org.tools4j.mmap.core.base.Describable;
+import org.tools4j.mmap.core.base.ErrorListener;
 import org.tools4j.mmap.core.buffer.MemoryBuffers;
+import org.tools4j.mmap.core.config.CoreConfigurations;
 import org.tools4j.mmap.core.buffer.MutableMemoryBuffer;
 import org.tools4j.mmap.core.unsafe.Unsafe;
 import org.tools4j.mmap.mapping.api.AccessMode;
-import org.tools4j.mmap.mapping.api.AsyncRuntime.Recurring;
 import org.tools4j.mmap.mapping.api.AsyncRuntime;
 import org.tools4j.mmap.mapping.api.RegionMetrics;
-import org.tools4j.mmap.mapping.impl.RegionMetricsImpl;
+import org.tools4j.mmap.mapping.config.MappingConfigurations;
+import org.tools4j.mmap.mapping.impl.RecurringRunner;
+import org.tools4j.mmap.mapping.impl.RecurringRunner.StoppableRecurring;
 
 import static java.util.Objects.requireNonNull;
+import static org.tools4j.mmap.core.internal.CacheLines.CACHE_LINE_LENGTH;
 import static org.tools4j.mmap.core.internal.Validations.validatePowerOfTwo;
 import static org.tools4j.mmap.mapping.api.NullValues.NULL_ADDRESS;
-import static org.tools4j.mmap.mapping.impl.Constants.CACHE_LINE_LENGTH;
-import static org.tools4j.mmap.mapping.impl.MappingValidations.validateRegionSize;
+import static org.tools4j.mmap.mapping.impl.MappingValidations.validateCloseTimeout;
 
 /**
  * A direct region mapper that delegates mapping operations synchronously to the underlying {@link FileMapper} and
- * performs unmapping operations asynchronously in another thread.
+ * performs unmapping operations asynchronously in another thread. Closing stops the unmapping task within the close
+ * timeout, gracefully first, unmapping the pending regions, see {@link RecurringRunner}.
  */
 @Unsafe
 record SyncRegionMapperAsyncUnmapper(AsyncRuntime asyncRuntime,
@@ -50,17 +55,20 @@ record SyncRegionMapperAsyncUnmapper(AsyncRuntime asyncRuntime,
 
     public SyncRegionMapperAsyncUnmapper(final AsyncRuntime asyncRuntime,
                                          final FileMapper fileMapper,
-                                         final int regionSize,
+                                         final RegionMetrics regionMetrics,
                                          final int unmapCacheSize) {
-        this(asyncRuntime, fileMapper, new RegionMetricsImpl(regionSize), unmapCacheSize);
+        this(asyncRuntime, fileMapper, regionMetrics, unmapCacheSize,
+                MappingConfigurations.defaultUnmappingCloseTimeoutNanos(), CoreConfigurations.defaultErrorListener());
     }
 
     public SyncRegionMapperAsyncUnmapper(final AsyncRuntime asyncRuntime,
                                          final FileMapper fileMapper,
                                          final RegionMetrics regionMetrics,
-                                         final int unmapCacheSize) {
-        this(asyncRuntime, fileMapper, regionMetrics,
-                startAsyncUnmapper(asyncRuntime, fileMapper, regionMetrics.regionSize(), unmapCacheSize));
+                                         final int unmapCacheSize,
+                                         final long closeTimeoutNanos,
+                                         final ErrorListener errorListener) {
+        this(asyncRuntime, fileMapper, regionMetrics, startAsyncUnmapper(asyncRuntime, fileMapper, regionMetrics,
+                unmapCacheSize, closeTimeoutNanos, errorListener));
     }
 
     SyncRegionMapperAsyncUnmapper(final AsyncRuntime asyncRuntime,
@@ -75,13 +83,14 @@ record SyncRegionMapperAsyncUnmapper(AsyncRuntime asyncRuntime,
 
     private static AsyncUnmapper startAsyncUnmapper(final AsyncRuntime asyncRuntime,
                                                     final FileMapper fileMapper,
-                                                    final int regionSize,
-                                                    final int unmapCacheSize) {
-        validateRegionSize(regionSize);
+                                                    final RegionMetrics regionMetrics,
+                                                    final int unmapCacheSize,
+                                                    final long closeTimeoutNanos,
+                                                    final ErrorListener errorListener) {
         validatePowerOfTwo("Unmap cache size", unmapCacheSize);
-        final AsyncUnmapper unmapper = new AsyncUnmapper(fileMapper, regionSize, unmapCacheSize);
-        asyncRuntime.register(unmapper);
-        return unmapper;
+        validateCloseTimeout(closeTimeoutNanos);
+        return new AsyncUnmapper(asyncRuntime, fileMapper, regionMetrics, unmapCacheSize, closeTimeoutNanos,
+                errorListener);
     }
 
     @Override
@@ -100,18 +109,24 @@ record SyncRegionMapperAsyncUnmapper(AsyncRuntime asyncRuntime,
     }
 
     @Override
+    public void sync(final long regionPosition, final long regionAddress, final int offset, final int length) {
+        DirectRegionMapper.super.sync(regionPosition, regionAddress, offset, length);
+    }
+
+    @Override
+    public long syncRegion(final long position, final int offset, final int length) {
+        return DirectRegionMapper.super.syncRegion(position, offset, length);
+    }
+
+    @Override
     public boolean isMappedInCache(final long position) {
         return DirectRegionMapper.super.isMappedInCache(position);
     }
 
-    @Override
-    public int regionSize() {
-        return DirectRegionMapper.super.regionSize();
-    }
 
     @Override
-    public long map(final long position) {
-        return DirectRegionMapper.super.map(position);
+    public long map(final long position, final MappingMode mode) {
+        return DirectRegionMapper.super.map(position, mode);
     }
 
     @Override
@@ -120,16 +135,15 @@ record SyncRegionMapperAsyncUnmapper(AsyncRuntime asyncRuntime,
     }
 
     @Override
-    public long mapInternal(final long position, final int regionSize) {
-        //NOTE: no pre-touch, mapped synchronously for immediate use
-        final long addr = fileMapper.map(position, regionSize, false);
+    public long mapInternal(final long position, final int mappingSize, final MappingMode mode) {
+        final long addr = fileMapper.map(position, mappingSize, mode);
         return addr > 0 ? addr : NULL_ADDRESS;
     }
 
     @Override
-    public void unmapInternal(final long position, final long address, final int regionSize) {
+    public void unmapInternal(final long position, final long address, final int mappingSize) {
         if (!asyncUnmapper.unmap(position, address)) {
-            fileMapper.unmap(position, address, regionSize);
+            fileMapper.unmap(position, address, mappingSize);
         }
     }
 
@@ -141,8 +155,7 @@ record SyncRegionMapperAsyncUnmapper(AsyncRuntime asyncRuntime,
     @Override
     public void close() {
         if (!isClosed()) {
-            asyncUnmapper.stopAndWait();
-            asyncRuntime.deregister(asyncUnmapper);
+            asyncUnmapper.runner.stop();
             fileMapper.close();
         }
     }
@@ -151,29 +164,33 @@ record SyncRegionMapperAsyncUnmapper(AsyncRuntime asyncRuntime,
     public String toString() {
         return "SyncRegionMapperAsyncUnmapper" +
                 ":fileMapper=" + fileMapper +
-                "|regionSize=" + regionSize() +
+                "|regionMetrics=" + regionMetrics +
                 "|unmappingCacheSize=" + (asyncUnmapper.ringMask + 1) +
                 "|closed=" + isClosed();
     }
 
-    private static final class AsyncUnmapper implements Recurring {
+    private static final class AsyncUnmapper implements StoppableRecurring, Describable {
         private static final int PRODUCER_OFFSET = CACHE_LINE_LENGTH;
         private static final int CONSUMER_OFFSET = 3 * CACHE_LINE_LENGTH;
         private static final int HEADER_LENGTH = 5 * CACHE_LINE_LENGTH;
         static final int RECORD_LENGTH = Long.BYTES + Long.BYTES;
         static final int RECORD_SHIFT = 4;
         final FileMapper fileMapper;
-        final int regionSize;
+        final RegionMetrics regionMetrics;
         final int ringMask;
         final MutableMemoryBuffer buffer;//header, then pos/addr pairs
-        final Timeout closeTimeout = new Timeout();
+        final RecurringRunner runner;
 
-        AsyncUnmapper(final FileMapper fileMapper, final int regionSize, final int unmapCacheSize) {
+        /** Starts unmapping on the given runtime, registering last with all other fields assigned */
+        AsyncUnmapper(final AsyncRuntime asyncRuntime, final FileMapper fileMapper, final RegionMetrics regionMetrics,
+                      final int unmapCacheSize, final long closeTimeoutNanos, final ErrorListener errorListener) {
             this.fileMapper = requireNonNull(fileMapper);
-            this.regionSize = regionSize;
+            this.regionMetrics = requireNonNull(regionMetrics);
             this.ringMask = unmapCacheSize - 1;
             this.buffer = MemoryBuffers.allocateDirect(HEADER_LENGTH + unmapCacheSize * RECORD_LENGTH,
                     CACHE_LINE_LENGTH);
+            //NOTE: the runtime thread never reads the runner
+            this.runner = RecurringRunner.start(asyncRuntime, this, closeTimeoutNanos, false, this, errorListener);
         }
 
         private int ringIndex(final int index) {
@@ -186,26 +203,13 @@ record SyncRegionMapperAsyncUnmapper(AsyncRuntime asyncRuntime,
 
         @Override
         public int execute() {
-            if (closeTimeout.isStoppedOrStopping()) {
-                return closeTimeout.isStopped() ? 0 : stop();
-            }
             return tryUnmapOne();
         }
 
-        private int stop() {
-            int work = 0;
-            if (closeTimeout.isStopGracefully()) {
-                //do at most one cache round, then stop
-                for (int i = 0; i <= ringMask; i++) {
-                    if (tryUnmapOne() == 0 || closeTimeout.isStopImmediately()) {
-                        break;
-                    }
-                    work++;
-                }
-            }
-            closeTimeout.stopped();
-            work++;
-            return work;
+        /** Unmaps one pending region per step, finished once none is pending */
+        @Override
+        public boolean finish() {
+            return tryUnmapOne() == 0;
         }
 
         private int tryUnmapOne() {
@@ -220,7 +224,7 @@ record SyncRegionMapperAsyncUnmapper(AsyncRuntime asyncRuntime,
             final long addr = buffer.getLong(offset + Long.BYTES);
             buffer.setMemory(offset, Long.BYTES + Long.BYTES, (byte)0);
             buffer.putIntRelease(CONSUMER_OFFSET, ixConsumerNew);
-            fileMapper.unmap(pos, addr, regionSize);
+            fileMapper.unmap(pos, addr, regionMetrics.mappingSize());
             return 1;
         }
 
@@ -238,8 +242,15 @@ record SyncRegionMapperAsyncUnmapper(AsyncRuntime asyncRuntime,
             return false;
         }
 
-        void stopAndWait() {
-            closeTimeout.stopAndWait();
+        @Override
+        public StringBuilder describeTo(final StringBuilder sb) {
+            return sb.append("AsyncUnmapper:fileMapper=").append(fileMapper)
+                    .append("|unmappingCacheSize=").append(ringMask + 1);
+        }
+
+        @Override
+        public String toString() {
+            return Describable.describe(this);
         }
     }
 }

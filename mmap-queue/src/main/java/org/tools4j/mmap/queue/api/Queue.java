@@ -39,6 +39,27 @@ import java.io.File;
  */
 public interface Queue extends Closeable {
     /**
+     * Returns the layout of this queue, as stored with the queue when it was created, which may differ from the
+     * configuration the queue was opened with; for instance, {@link QueueLayoutConfig#safeEntryLength()} and
+     * {@link QueueLayoutConfig#maxEntryLength()} are the entry lengths an appender of this queue supports.
+     * <p>
+     * For a queue opened {@linkplain OpenMode#READ_ONLY_LAZY lazily} that does not exist yet, this method reads the
+     * queue's meta file on every call until the queue is created, and returns null until then.
+     *
+     * @return the queue layout, or null if the queue was opened lazily and does not exist yet
+     */
+    QueueLayoutConfig layout();
+
+    /**
+     * Returns the durability of this queue: how far its entries are synced to disk, and the means to request syncing.
+     * The queue syncs its entries if its {@linkplain QueueLayoutConfig#syncMode() sync mode} is on, in the background
+     * as configured by its {@linkplain QueueConfig#durabilityConfig() durability configuration}.
+     *
+     * @return the durability of this queue, the same instance for every call
+     */
+    Durability durability();
+
+    /**
      * Creates an appender using the queue's default {@link QueueConfig#appenderConfig() appender configuration}.
      *
      * @return new instance of an appender
@@ -120,7 +141,25 @@ public interface Queue extends Closeable {
 
     /**
      * Closes this queue and all appenders, pollers, entry readers, entry iterators and index readers created through
-     * it. Exceptions thrown while closing those are ignored.
+     * it that are still open. Errors closing those are reported to the queue's
+     * {@linkplain QueueConfig#errorListener() error listener}, and the others are still closed.
+     * <p>
+     * A queue instance that syncs its entries, at its sync interval or on request, including the request of each
+     * appender closing, syncs the entries requested so far, which include all entries appended through it, before
+     * this method returns, waiting for its syncer up to the
+     * {@linkplain org.tools4j.mmap.queue.config.DurabilityConfig#closeTimeoutNanos() close timeout}, see
+     * {@link #durability()}.
+     * <p>
+     * Closing releases the queue elements but does not stop the threads using them: they are not thread-safe, and
+     * closing one while another thread uses it can crash the JVM, since its memory is unmapped. Call this method only
+     * once the threads using the elements have finished with them, with a happens-before edge to this call, for
+     * instance through {@link Thread#join()} or a volatile flag the threads set when done. Preferably each thread
+     * closes its own elements, leaving this method to close the queue only.
+     * <p>
+     * Before closing any element, this method warns through the error listener of every element still open that
+     * another thread created, which should have closed it. If that thread still uses the element, the warning hints at
+     * the cause of a crash, provided that the listener writes it synchronously, as the default logging listener does
+     * with a synchronous log appender.
      */
     @Override
     void close();
@@ -162,23 +201,34 @@ public interface Queue extends Closeable {
      *     <li>{@link OpenMode#CREATE CREATE}: the queue must not exist, and is created</li>
      *     <li>{@link OpenMode#OPEN_OR_CREATE OPEN_OR_CREATE}: the queue is opened if it exists, and created
      *         otherwise</li>
-     *     <li>{@link OpenMode#RECREATE RECREATE}: the queue is deleted if it exists, and created again</li>
+     *     <li>{@link OpenMode#RECREATE RECREATE}: the queue is deleted if it exists, and created again; fails while
+     *         another queue instance has it open for writing</li>
      * </ul>
      * A queue exists once it has been created, even if it is still empty. Creating a queue creates its directory if
      * necessary, which requires the parent directory to exist. The queue files are stored inside the directory and are
-     * named after it, e.g. {@code <dir>/<dir>_hdr.mmq}.
+     * named after it, e.g. {@code <dir>/<dir>_head.mmq}.
      * <p>
      * The {@link QueueLayoutConfig queue layout}, consisting of the settings that must be the same for all appenders
      * and readers, is fixed when the queue is created and stored with the queue. When an existing queue is opened, its
      * stored layout is used instead of the layout values of the given configuration.
+     * <p>
+     * The first queue instance to open the queue for writing, while no other is open for writing, releases the
+     * appender IDs of writers that ended without closing, and recovers the queue after a crash of a writer as defined
+     * by the {@link org.tools4j.mmap.queue.config.DurabilityConfig#recoveryMode() recovery mode}.
      *
      * @param directory the queue directory
      * @param openMode  the mode to open the queue with
      * @param config    the queue configuration
      * @return a new queue instance
-     * @throws IllegalArgumentException if the queue cannot be opened as defined by the open mode, for instance if it
-     *                                  must exist but does not, or if the parent directory does not exist
-     * @throws IllegalStateException    if the queue was created with an unsupported format version
+     * @throws IllegalArgumentException  if the queue cannot be opened as defined by the open mode, for instance if it
+     *                                   must exist but does not, or if the parent directory does not exist, or if the
+     *                                   directory has no name of its own, as the root of a file system or {@code .}
+     *                                   or {@code ..}
+     * @throws IllegalStateException     if the queue was created with an unsupported format version, or if it is to
+     *                                   be recreated while another queue instance has it open for writing
+     * @throws RecoveryRequiredException if the queue requires recovery after a crash of a writer, which the
+     *                                   {@link org.tools4j.mmap.queue.config.RecoveryMode#MANUAL MANUAL} recovery
+     *                                   mode leaves to the application
      */
     static Queue open(final File directory, final OpenMode openMode, final QueueConfig config) {
         return new QueueImpl(directory, openMode, config);

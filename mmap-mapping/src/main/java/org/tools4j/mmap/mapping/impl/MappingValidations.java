@@ -23,7 +23,9 @@
  */
 package org.tools4j.mmap.mapping.impl;
 
-import org.tools4j.mmap.mapping.api.RegionMetrics;
+import org.tools4j.mmap.mapping.config.MappingConfig;
+
+import java.io.File;
 
 import static org.tools4j.mmap.core.internal.PowersOfTwo.isPowerOfTwo;
 import static org.tools4j.mmap.core.internal.Validations.validateGreaterThanZero;
@@ -34,6 +36,42 @@ import static org.tools4j.mmap.mapping.impl.Constants.REGION_SIZE_GRANULARITY;
 
 public enum MappingValidations {
     ;
+
+    /**
+     * Validates the sizes of a mapping config for a writable file on {@code hugetlbfs}, whose mappings and file
+     * lengths must be multiples of its huge page size.
+     *
+     * @param config       the mapping config of the file
+     * @param hugePageSize the huge page size of the file system of the file, 0 if not on {@code hugetlbfs}, which
+     *                     validates nothing
+     * @param file         the file, or base file of rolling files
+     * @throws IllegalArgumentException if a size is not a multiple of the huge page size
+     */
+    public static void validateHugePageSizes(final MappingConfig config, final long hugePageSize, final File file) {
+        validateHugePageMultiple("Region size", config.regionSize(), hugePageSize, file);
+        validateHugePageMultiple("Overlap size", config.overlapSize(), hugePageSize, file);
+        validateHugePageMultiple("Min file size", config.minFileSize(), hugePageSize, file);
+        validateHugePageMultiple("Max file size", config.maxFileSize(), hugePageSize, file);
+    }
+
+    /**
+     * Validates that a size of a file on {@code hugetlbfs} is a multiple of its huge page size.
+     *
+     * @param name         the name of the size in the message, for instance {@code Region size}
+     * @param size         the size, zero being a multiple
+     * @param hugePageSize the huge page size, 0 if not on {@code hugetlbfs}, which validates nothing
+     * @param file         the file, for the message
+     * @throws IllegalArgumentException if the size is not a multiple of the huge page size
+     */
+    public static void validateHugePageMultiple(final String name,
+                                                final long size,
+                                                final long hugePageSize,
+                                                final File file) {
+        if (hugePageSize > 0 && size % hugePageSize != 0) {
+            throw new IllegalArgumentException(name + " " + size + " is not a multiple of the huge page size " +
+                    hugePageSize + " of hugetlbfs: " + file);
+        }
+    }
 
     public static void validateAddress(final long address) {
         if (address <= NULL_ADDRESS) {
@@ -53,32 +91,10 @@ public enum MappingValidations {
         }
     }
 
-    public static void validatePosition(final long position, final long positionStepSize) {
-        assert isPowerOfTwo(positionStepSize);
-        if (position < 0 || 0 != (position & (positionStepSize - 1))) {
-            throw new IllegalArgumentException("Invalid position " + position +
-                    " for mapping with position step size " + positionStepSize);
-        }
-    }
-
-    public static void validateRegionPosition(final long position, final RegionMetrics regionMetrics) {
-        validateRegionPosition(position, regionMetrics.regionSize());
-    }
-
     public static void validateRegionPosition(final long position, final int regionSize) {
         assert isPowerOfTwo(regionSize);
         if (position < 0 || 0 != (position & (regionSize - 1))) {
             throw new IllegalArgumentException("Invalid region position " + position + " for region size " + regionSize);
-        }
-    }
-
-    public static void validateRegionOffset(final int offset, final RegionMetrics regionMetrics) {
-        validateRegionOffset(offset, regionMetrics.regionSize());
-    }
-
-    public static void validateRegionOffset(final int offset, final int regionSize) {
-        if (offset < 0 || offset >= regionSize) {
-            throw new IllegalArgumentException("Invalid region offset " + offset + " for region size " + regionSize);
         }
     }
 
@@ -89,20 +105,10 @@ public enum MappingValidations {
         }
     }
 
-    public static void validatePositionDelta(final long position, final long delta, final long positionStepSize) {
-        assert position >= 0;
-        assert isPowerOfTwo(positionStepSize);
-        final long pos = position + delta;
-        if (pos < 0 || 0 != (pos & (positionStepSize - 1))) {
-            throw new IllegalArgumentException("Invalid position delta " + delta + " from start position " + position +
-                    " for mapping with position step size " + positionStepSize);
-        }
-    }
-
     public static void validateLimit(final long position, final long limit, final int maxLength) {
         if (position > limit || (limit - position) > maxLength) {
             throw new IllegalArgumentException("Invalid limit " + limit + " for position " + position +
-                    " and adaptive mapping with max-length " + maxLength);
+                    " and mapping with max length " + maxLength);
         }
     }
 
@@ -112,10 +118,16 @@ public enum MappingValidations {
                     " and file size " + fileSize);
         }
     }
-    public static void validateAdaptiveMappingLength(final int length, final int maxLength) {
-        if (length < 0 || length > maxLength) {
-            throw new IllegalArgumentException("Invalid length " + length + " for adaptive mapping with max-length " +
-                    maxLength);
+
+    /** Validates a requested length, the explicit length argument of a move or the length kept from previous ones */
+    public static void validateMappingLength(final long position, final int length, final int maxLength) {
+        if (length < 0) {
+            throw new IllegalArgumentException("Invalid length " + length +
+                    ", must be non-negative or STRETCH_LENGTH (-1)");
+        }
+        if (length > maxLength) {
+            throw new IllegalArgumentException("Requested length " + length + " exceeds max length " + maxLength +
+                    " at position " + position);
         }
     }
 
@@ -123,6 +135,39 @@ public enum MappingValidations {
         if (!isPowerOfTwo(regionSize) || regionSize % REGION_SIZE_GRANULARITY != 0) {
             throw new IllegalArgumentException("Region size must be a power of two and a multiple of " +
                     REGION_SIZE_GRANULARITY + " but was " + regionSize);
+        }
+    }
+
+    /** Validates a configured overlap size, which may be {@link MappingConfig#OVERLAP_SIZE_AUTO} */
+    public static void validateConfiguredOverlapSize(final int overlapSize) {
+        if (overlapSize != MappingConfig.OVERLAP_SIZE_AUTO) {
+            validateOverlapSize(overlapSize);
+        }
+    }
+
+    public static void validateOverlapSize(final int overlapSize) {
+        if (overlapSize < 0 || overlapSize % REGION_SIZE_GRANULARITY != 0) {
+            throw new IllegalArgumentException("Overlap size must be non-negative and a multiple of " +
+                    REGION_SIZE_GRANULARITY + " but was " + overlapSize);
+        }
+    }
+
+    public static void validateAlignment(final int alignment, final int regionSize) {
+        if (!isPowerOfTwo(alignment) || alignment > regionSize) {
+            throw new IllegalArgumentException("Alignment must be a power of two no greater than region size " +
+                    regionSize + " but was " + alignment);
+        }
+    }
+
+    /** Validates the overlap size relative to the region size, which is expected to be valid */
+    public static void validateOverlapSize(final int regionSize, final int overlapSize) {
+        if (overlapSize < 0 || overlapSize > regionSize) {
+            throw new IllegalArgumentException("Overlap size must be between zero and region size " + regionSize +
+                    " but was " + overlapSize);
+        }
+        if ((long)regionSize + overlapSize > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Region size " + regionSize + " plus overlap size " + overlapSize +
+                    " exceeds max mapping size " + Integer.MAX_VALUE);
         }
     }
 
@@ -202,6 +247,13 @@ public enum MappingValidations {
 
     public static void validateUnmappingCacheSize(final int cacheSize) {
         validatePowerOfTwo("Unmapping cache size", cacheSize);
+    }
+
+    public static void validateCloseTimeout(final long closeTimeoutNanos) {
+        if (closeTimeoutNanos <= 0) {
+            throw new IllegalArgumentException("Close timeout must be positive but was " + closeTimeoutNanos +
+                    " nanoseconds");
+        }
     }
 
     public static void validateFilesToCreateAhead(final int filesToCreateAhead) {
