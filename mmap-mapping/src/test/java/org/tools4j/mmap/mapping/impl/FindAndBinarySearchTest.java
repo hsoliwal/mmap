@@ -23,7 +23,6 @@
  */
 package org.tools4j.mmap.mapping.impl;
 
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -36,6 +35,7 @@ import org.tools4j.mmap.core.buffer.MemoryBuffers;
 import org.tools4j.mmap.core.buffer.MutableMemoryBuffer;
 import org.tools4j.mmap.mapping.api.DynamicMapping;
 import org.tools4j.mmap.mapping.api.RegionMetrics;
+import org.tools4j.mmap.mapping.unsafe.MappingMode;
 import org.tools4j.mmap.mapping.unsafe.RegionMapper;
 
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,16 +46,17 @@ import static java.util.Objects.requireNonNull;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.when;
 import static org.tools4j.mmap.mapping.api.NullValues.NULL_ADDRESS;
 
 /**
- * Base test class implemented for different concrete mappings to test
- * {@link DynamicMapping#findLast(long, long, Predicate) findLast(..)} and
- * {@link DynamicMapping#binarySearchLast(long, long, Predicate) binarySearchLast(..)}.
+ * Unit test for {@link DynamicMapping#findLast(long, long, Predicate) findLast(..)} and
+ * {@link DynamicMapping#binarySearchLast(long, long, Predicate) binarySearchLast(..)} of {@link DynamicMappingImpl},
+ * implemented by {@link DynamicMappings}.
  */
-abstract class FindAndBinarySearchTest {
+class FindAndBinarySearchTest {
 
     private static final int nOfRegions = 4;
 
@@ -66,8 +67,6 @@ abstract class FindAndBinarySearchTest {
     void init() {
         MockitoAnnotations.openMocks(this);
     }
-
-    abstract DynamicMapping createMapping(RegionMapper regionMapper);
 
 
     @ParameterizedTest(name = "regionSize={0}, bytes={2}, startPosition={1}, expectedPosition={3}")
@@ -129,18 +128,15 @@ abstract class FindAndBinarySearchTest {
                          final long expectedPosition,
                          final boolean count) {
         //given
-        final RegionMetrics regionMetrics = new RegionMetricsImpl(regionSize);
+        final RegionMetrics regionMetrics = new RegionMetricsImpl(regionSize, 0);
         final AtomicInteger counter = count ? new AtomicInteger() : null;
         final int expectedLinearCount = 1 + (int) ceil(Math.max(0, 1 + expectedPosition - startPosition), bytes);
         final int expectedLogCount = Math.max(1, 2 * (int) Math.ceil(log2(expectedLinearCount)));
         final Predicate<DynamicMapping> matcher = count ? counter(matcher(bytes), counter) : matcher(bytes);
         final MutableMemoryBuffer dataBuffer = dataBuffer(bytes, expectedPosition, dataLength);
         when(regionMapper.regionMetrics()).thenReturn(regionMetrics);
-        when(regionMapper.regionSize()).thenReturn(regionSize);
-        when(regionMapper.map(anyLong())).thenAnswer(mapRegion(dataLength, dataBuffer));
-        final DynamicMapping mapping = createMapping(regionMapper);
-        Assumptions.assumeTrue(bytes % mapping.positionStepSize() == 0, bytes +
-                " position increments not supported by " + mapping.getClass().getSimpleName());
+        when(regionMapper.map(anyLong(), any(MappingMode.class))).thenAnswer(mapRegion(dataLength, dataBuffer));
+        final DynamicMapping mapping = new DynamicMappingImpl(regionMapper, true);
 
         //when
         if (counter != null) counter.set(0);

@@ -111,6 +111,21 @@ public interface QueueConfigurator extends QueueConfig {
     QueueConfigurator payloadRegionSize(int payloadRegionSize);
 
     /**
+     * Sets the payload overlap size in bytes, defining the maximum entry length, see
+     * {@link QueueLayoutConfig#payloadOverlapSize()}; {@link QueueLayoutConfig#PAYLOAD_OVERLAP_SIZE_AUTO} leaves it
+     * to the file system. It is part of the queue layout, used only when the queue is created; an existing queue uses
+     * its stored layout. Opening a queue fails if it is greater than the payload region size, or on {@code hugetlbfs}
+     * not 0 or a multiple of the huge page size.
+     *
+     * @param payloadOverlapSize the payload overlap size in bytes, or
+     *                           {@link QueueLayoutConfig#PAYLOAD_OVERLAP_SIZE_AUTO}
+     * @return this configurator for method chaining
+     * @throws IllegalArgumentException if the value is neither {@link QueueLayoutConfig#PAYLOAD_OVERLAP_SIZE_AUTO} nor
+     *                                  a non-negative multiple of 4096
+     */
+    QueueConfigurator payloadOverlapSize(int payloadOverlapSize);
+
+    /**
      * Sets the flag whether the header file is expanded on demand, see {@link QueueLayoutConfig#expandHeaderFile()}.
      * It is part of the queue layout, used only when the queue is created; an existing queue uses its stored layout.
      *
@@ -147,6 +162,26 @@ public interface QueueConfigurator extends QueueConfig {
      * @return this configurator for method chaining
      */
     QueueConfigurator rollPayloadFiles(boolean rollPayloadFiles);
+
+    /**
+     * Sets whether the queue syncs its entries to disk, see {@link QueueLayoutConfig#syncMode()}. It is part of the
+     * queue layout, used only when the queue is created, which resolves {@link SyncMode#AUTO AUTO}; an existing queue
+     * uses its stored layout.
+     *
+     * @param syncMode the sync mode
+     * @return this configurator for method chaining
+     */
+    QueueConfigurator syncMode(SyncMode syncMode);
+
+    /**
+     * Sets whether appenders store a checksum with each entry, see {@link QueueLayoutConfig#checksumMode()}. It is
+     * part of the queue layout, used only when the queue is created, which resolves {@link ChecksumMode#AUTO AUTO};
+     * an existing queue uses its stored layout.
+     *
+     * @param checksumMode the checksum mode
+     * @return this configurator for method chaining
+     */
+    QueueConfigurator checksumMode(ChecksumMode checksumMode);
 
     /**
      * Sets the maximum number of header files kept open at once by all appenders and readers if the header file is
@@ -351,6 +386,26 @@ public interface QueueConfigurator extends QueueConfig {
      * @return this configurator for method chaining
      */
     QueueConfigurator indexReaderConfig(Consumer<? super IndexReaderConfigurator> configurator);
+
+    /**
+     * Sets the durability configuration of the queue instance.
+     *
+     * @param config the durability configuration
+     * @return this configurator for method chaining
+     */
+    QueueConfigurator durabilityConfig(DurabilityConfig config);
+
+    /**
+     * Configures the durability configuration, usually provided in lambda-format, for instance:
+     * <pre>{@code
+     * config.durabilityConfig(cfg -> cfg.syncInterval(10, TimeUnit.MILLISECONDS));
+     * }</pre>
+     * The configurator passed to the consumer starts from the current durability configuration of this configurator.
+     *
+     * @param configurator a consumer for the configurator to customize the durability configuration
+     * @return this configurator for method chaining
+     */
+    QueueConfigurator durabilityConfig(Consumer<? super DurabilityConfigurator> configurator);
 
     /**
      * Sets the listener for lifecycle events of the queue, its appenders and readers, and of the files and other

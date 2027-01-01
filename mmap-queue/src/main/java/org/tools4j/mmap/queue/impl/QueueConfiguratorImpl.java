@@ -30,6 +30,9 @@ import org.tools4j.mmap.mapping.config.MappingStrategyConfig;
 import org.tools4j.mmap.mapping.config.MappingStrategyConfigurator;
 import org.tools4j.mmap.queue.config.AppenderConfig;
 import org.tools4j.mmap.queue.config.AppenderConfigurator;
+import org.tools4j.mmap.queue.config.ChecksumMode;
+import org.tools4j.mmap.queue.config.DurabilityConfig;
+import org.tools4j.mmap.queue.config.DurabilityConfigurator;
 import org.tools4j.mmap.queue.config.IndexReaderConfig;
 import org.tools4j.mmap.queue.config.IndexReaderConfigurator;
 import org.tools4j.mmap.queue.config.MappingStrategy;
@@ -38,6 +41,7 @@ import org.tools4j.mmap.queue.config.QueueConfigurations;
 import org.tools4j.mmap.queue.config.QueueConfigurator;
 import org.tools4j.mmap.queue.config.ReaderConfig;
 import org.tools4j.mmap.queue.config.ReaderConfigurator;
+import org.tools4j.mmap.queue.config.SyncMode;
 
 import java.util.function.Consumer;
 
@@ -52,10 +56,13 @@ import static org.tools4j.mmap.queue.config.QueueConfigurations.defaultMaxPayloa
 import static org.tools4j.mmap.queue.config.QueueConfigurations.defaultMinHeaderFileSize;
 import static org.tools4j.mmap.queue.config.QueueConfigurations.defaultMinPayloadFileSize;
 import static org.tools4j.mmap.queue.config.QueueConfigurations.defaultPayloadRegionSize;
-import static org.tools4j.mmap.queue.impl.AppenderIdPool.validateMaxAppenders;
+import static org.tools4j.mmap.queue.impl.QueueValidations.validateMaxAppenders;
 import static org.tools4j.mmap.queue.impl.QueueConfigDefaults.QUEUE_CONFIG_DEFAULTS;
+import static org.tools4j.mmap.queue.impl.QueueValidations.validatePayloadOverlapSize;
 
 public class QueueConfiguratorImpl implements QueueConfigurator {
+    /** Payload overlap size not set, taken from the defaults, unlike {@link #PAYLOAD_OVERLAP_SIZE_AUTO} */
+    private static final int PAYLOAD_OVERLAP_SIZE_UNSET = -2;
     private final QueueConfig defaults;
     private int maxAppenders;
     private long minHeaderFileSize;
@@ -64,15 +71,19 @@ public class QueueConfiguratorImpl implements QueueConfigurator {
     private long maxPayloadFileSize;
     private int headerRegionSize;
     private int payloadRegionSize;
+    private int payloadOverlapSize;
     private Boolean expandHeaderFile;
     private Boolean expandPayloadFiles;
     private Boolean rollHeaderFile;
     private Boolean rollPayloadFiles;
+    private SyncMode syncMode;
+    private ChecksumMode checksumMode;
     private AppenderConfig appenderConfig;
     private ReaderConfig pollerConfig;
     private ReaderConfig entryReaderConfig;
     private ReaderConfig entryIteratorConfig;
     private IndexReaderConfig indexReaderConfig;
+    private DurabilityConfig durabilityConfig;
     private LifecycleListener lifecycleListener;
     private ErrorListener errorListener;
 
@@ -94,15 +105,19 @@ public class QueueConfiguratorImpl implements QueueConfigurator {
         maxPayloadFileSize = 0;
         headerRegionSize = 0;
         payloadRegionSize = 0;
+        payloadOverlapSize = PAYLOAD_OVERLAP_SIZE_UNSET;
         expandHeaderFile = null;
         expandPayloadFiles = null;
         rollHeaderFile = null;
         rollPayloadFiles = null;
+        syncMode = null;
+        checksumMode = null;
         appenderConfig = null;
         pollerConfig = null;
         entryReaderConfig = null;
         entryIteratorConfig = null;
         indexReaderConfig = null;
+        durabilityConfig = null;
         lifecycleListener = null;
         errorListener = null;
         return this;
@@ -235,6 +250,24 @@ public class QueueConfiguratorImpl implements QueueConfigurator {
     }
 
     @Override
+    public int payloadOverlapSize() {
+        if (payloadOverlapSize == PAYLOAD_OVERLAP_SIZE_UNSET) {
+            payloadOverlapSize = defaults.payloadOverlapSize();
+        }
+        if (payloadOverlapSize == PAYLOAD_OVERLAP_SIZE_UNSET) {
+            payloadOverlapSize = PAYLOAD_OVERLAP_SIZE_AUTO;
+        }
+        return payloadOverlapSize;
+    }
+
+    @Override
+    public QueueConfigurator payloadOverlapSize(final int payloadOverlapSize) {
+        validatePayloadOverlapSize(payloadOverlapSize);
+        this.payloadOverlapSize = payloadOverlapSize;
+        return this;
+    }
+
+    @Override
     public boolean expandHeaderFile() {
         if (expandHeaderFile == null) {
             expandHeaderFile = defaults.expandHeaderFile();
@@ -287,6 +320,34 @@ public class QueueConfiguratorImpl implements QueueConfigurator {
     @Override
     public QueueConfigurator rollPayloadFiles(final boolean rollPayloadFiles) {
         this.rollPayloadFiles = rollPayloadFiles;
+        return this;
+    }
+
+    @Override
+    public SyncMode syncMode() {
+        if (syncMode == null) {
+            syncMode = defaults.syncMode();
+        }
+        return syncMode;
+    }
+
+    @Override
+    public QueueConfigurator syncMode(final SyncMode syncMode) {
+        this.syncMode = requireNonNull(syncMode);
+        return this;
+    }
+
+    @Override
+    public ChecksumMode checksumMode() {
+        if (checksumMode == null) {
+            checksumMode = defaults.checksumMode();
+        }
+        return checksumMode;
+    }
+
+    @Override
+    public QueueConfigurator checksumMode(final ChecksumMode checksumMode) {
+        this.checksumMode = requireNonNull(checksumMode);
         return this;
     }
 
@@ -505,6 +566,28 @@ public class QueueConfiguratorImpl implements QueueConfigurator {
     }
 
     @Override
+    public DurabilityConfig durabilityConfig() {
+        if (durabilityConfig == null) {
+            durabilityConfig = defaults.durabilityConfig();
+        }
+        return durabilityConfig;
+    }
+
+    @Override
+    public QueueConfigurator durabilityConfig(final DurabilityConfig config) {
+        this.durabilityConfig = requireNonNull(config);
+        return this;
+    }
+
+    @Override
+    public QueueConfigurator durabilityConfig(final Consumer<? super DurabilityConfigurator> configurator) {
+        final DurabilityConfigurator config = DurabilityConfigurator.configure(durabilityConfig());
+        configurator.accept(config);
+        this.durabilityConfig = config;
+        return this;
+    }
+
+    @Override
     public LifecycleListener lifecycleListener() {
         if (lifecycleListener == null) {
             lifecycleListener = defaults.lifecycleListener();
@@ -553,15 +636,19 @@ public class QueueConfiguratorImpl implements QueueConfigurator {
                 "|maxPayloadFileSize=" + maxPayloadFileSize +
                 "|headerRegionSize=" + headerRegionSize +
                 "|payloadRegionSize=" + payloadRegionSize +
+                "|payloadOverlapSize=" + payloadOverlapSize +
                 "|expandHeaderFile=" + expandHeaderFile +
                 "|expandPayloadFiles=" + expandPayloadFiles +
                 "|rollHeaderFile=" + rollHeaderFile +
                 "|rollPayloadFiles=" + rollPayloadFiles +
+                "|syncMode=" + syncMode +
+                "|checksumMode=" + checksumMode +
                 "|appenderConfig={" + appenderConfig + "}" +
                 "|pollerConfig={" + pollerConfig + "}" +
                 "|entryReaderConfig={" + entryReaderConfig + "}" +
                 "|entryIteratorConfig={" + entryIteratorConfig + "}" +
                 "|indexReaderConfig={" + indexReaderConfig + "}" +
+                "|durabilityConfig={" + durabilityConfig + "}" +
                 "|lifecycleListener=" + lifecycleListener +
                 "|errorListener=" + errorListener;
     }

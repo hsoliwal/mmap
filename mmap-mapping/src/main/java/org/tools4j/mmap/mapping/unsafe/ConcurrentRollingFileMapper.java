@@ -28,6 +28,7 @@ import org.tools4j.mmap.core.base.ErrorListener;
 import org.tools4j.mmap.core.base.LifecycleListener;
 import org.tools4j.mmap.core.concurrent.AtomicArray;
 import org.tools4j.mmap.core.config.CoreConfigurations;
+import org.tools4j.mmap.core.internal.FileChannels;
 import org.tools4j.mmap.core.unsafe.Unsafe;
 import org.tools4j.mmap.mapping.api.AccessMode;
 import org.tools4j.mmap.mapping.api.FileInitialiser;
@@ -43,16 +44,22 @@ import java.util.function.IntFunction;
 
 import static java.util.Objects.requireNonNull;
 import static org.tools4j.mmap.core.internal.Validations.alreadyClosedException;
+import static org.tools4j.mmap.core.internal.Validations.validateNotClosed;
 import static org.tools4j.mmap.mapping.api.NullValues.NULL_ADDRESS;
 import static org.tools4j.mmap.mapping.api.NullValues.NULL_POSITION;
 import static org.tools4j.mmap.mapping.impl.MappingValidations.validateFilesToCreateAhead;
 import static org.tools4j.mmap.mapping.impl.MappingValidations.validateMaxFileSize;
 import static org.tools4j.mmap.mapping.impl.MappingValidations.validateMaxOpenFiles;
+import static org.tools4j.mmap.mapping.impl.MappingValidations.validateOverlapSize;
 import static org.tools4j.mmap.mapping.impl.MappingValidations.validateRegionSize;
 
 /**
  * Splits a logical stream across multiple physical files ("rolling"), creating a new file once the current one reaches
  * its maximum size and keeping at most a configured number of files open at a time.
+ * <p>
+ * Every file is physically larger than the max file size by the overlap size, so that its last region can be mapped
+ * with the overlap. This tail is only accessible through the last region of the file: positions beyond the max file
+ * size are mapped from the next file, whose first bytes are not the ones in the tail of the previous file.
  * <p>
  * The files are shared by {@link PerThreadFileMapper}s. The factory methods return the owner; per-thread file mappers
  * for other threads are obtained via {@link FileMappers#forThread(FileMapper)}.
@@ -70,6 +77,7 @@ public final class ConcurrentRollingFileMapper implements Describable {
     private final Function<? super File, ? extends FileMapper> fileMapperFactory;
     private final long maxFileSize;
     private final int regionSize;
+    private final int overlapSize;
     private final int filesToCreateAhead;
     private final int maxOpenFiles;
     private final AccessMode accessMode;
@@ -89,6 +97,7 @@ public final class ConcurrentRollingFileMapper implements Describable {
                                         final Function<? super File, ? extends FileMapper> fileMapperFactory,
                                         final long maxFileSize,
                                         final int regionSize,
+                                        final int overlapSize,
                                         final int filesToCreateAhead,
                                         final int maxOpenFiles,
                                         final AccessMode accessMode,
@@ -98,6 +107,7 @@ public final class ConcurrentRollingFileMapper implements Describable {
         requireNonNull(fileMapperFactory);
         validateMaxFileSize(maxFileSize);
         validateRegionSize(regionSize);
+        validateOverlapSize(regionSize, overlapSize);
         validateFilesToCreateAhead(filesToCreateAhead);
         validateMaxOpenFiles(maxOpenFiles);
         requireNonNull(accessMode);
@@ -117,6 +127,7 @@ public final class ConcurrentRollingFileMapper implements Describable {
         this.fileMapperFactory = fileMapperFactory;
         this.maxFileSize = maxFileSize;
         this.regionSize = regionSize;
+        this.overlapSize = overlapSize;
         this.filesToCreateAhead = filesToCreateAhead;
         this.maxOpenFiles = maxOpenFiles;
         this.accessMode = accessMode;
@@ -131,22 +142,24 @@ public final class ConcurrentRollingFileMapper implements Describable {
 
     public static FileMapper forReadOnly(final File baseFile,
                                          final MappingConfig config) {
-        return forReadOnly(baseFile, config.maxFileSize(), config.regionSize(), config.maxOpenFiles(),
-                config.fileInitialiser(), config.lifecycleListener(), config.errorListener());
+        return forReadOnly(baseFile, config.maxFileSize(), config.regionSize(), config.overlapSize(),
+                config.maxOpenFiles(), config.fileInitialiser(), config.lifecycleListener(), config.errorListener());
     }
 
     public static FileMapper forReadOnly(final File baseFile,
                                          final long maxFileSize,
                                          final int regionSize,
+                                         final int overlapSize,
                                          final int maxOpenFiles,
                                          final FileInitialiser fileInitialiser) {
-        return forReadOnly(baseFile, maxFileSize, regionSize, maxOpenFiles, fileInitialiser,
+        return forReadOnly(baseFile, maxFileSize, regionSize, overlapSize, maxOpenFiles, fileInitialiser,
                 MappingConfigurations.defaultLifecycleListener(), CoreConfigurations.defaultErrorListener());
     }
 
     public static FileMapper forReadOnly(final File baseFile,
                                          final long maxFileSize,
                                          final int regionSize,
+                                         final int overlapSize,
                                          final int maxOpenFiles,
                                          final FileInitialiser fileInitialiser,
                                          final LifecycleListener lifecycleListener,
@@ -156,14 +169,15 @@ public final class ConcurrentRollingFileMapper implements Describable {
         requireNonNull(errorListener);
         return new ConcurrentRollingFileMapper(baseFile,
                 file -> new ReadOnlyFileMapper(file, fileInitialiser, lifecycleListener, errorListener),
-                maxFileSize, regionSize, 0, maxOpenFiles, AccessMode.READ_ONLY, lifecycleListener, errorListener).newOwnerMapper();
+                maxFileSize, regionSize, overlapSize, 0, maxOpenFiles, AccessMode.READ_ONLY, lifecycleListener,
+                errorListener).newOwnerMapper();
     }
 
     public static FileMapper forReadWrite(final File baseFile,
                                           final AccessMode accessMode,
                                           final MappingConfig config) {
         return forReadWrite(baseFile, accessMode, config.expandFile(), config.minFileSize(), config.maxFileSize(),
-                config.regionSize(), config.filesToCreateAhead(), config.maxOpenFiles(),
+                config.regionSize(), config.overlapSize(), config.filesToCreateAhead(), config.maxOpenFiles(),
                 config.fileInitialiser(), config.lifecycleListener(), config.errorListener());
     }
 
@@ -173,10 +187,11 @@ public final class ConcurrentRollingFileMapper implements Describable {
                                           final long minFileSize,
                                           final long maxFileSize,
                                           final int regionSize,
+                                          final int overlapSize,
                                           final int filesToCreateAhead,
                                           final int maxOpenFiles,
                                           final FileInitialiser fileInitialiser) {
-        return forReadWrite(baseFile, accessMode, expandFile, minFileSize, maxFileSize, regionSize,
+        return forReadWrite(baseFile, accessMode, expandFile, minFileSize, maxFileSize, regionSize, overlapSize,
                 filesToCreateAhead, maxOpenFiles, fileInitialiser, MappingConfigurations.defaultLifecycleListener(),
                 CoreConfigurations.defaultErrorListener());
     }
@@ -187,6 +202,7 @@ public final class ConcurrentRollingFileMapper implements Describable {
                                           final long minFileSize,
                                           final long maxFileSize,
                                           final int regionSize,
+                                          final int overlapSize,
                                           final int filesToCreateAhead,
                                           final int maxOpenFiles,
                                           final FileInitialiser fileInitialiser,
@@ -196,13 +212,15 @@ public final class ConcurrentRollingFileMapper implements Describable {
         requireNonNull(fileInitialiser);
         requireNonNull(lifecycleListener);
         requireNonNull(errorListener);
+        //NOTE: one lock file for all files of the stream, as only its last file grows
+        final File lockFile = FileHandle.lockFileFor(accessMode, baseFile);
         final Function<File, FileMapper> fileMapperFactory = expandFile ?
-                file -> new ExpandableSizeFileMapper(file, minFileSize, maxFileSize, regionSize, fileInitialiser,
-                        lifecycleListener, errorListener) :
-                file -> new FixedSizeFileMapper(file, maxFileSize, accessMode, fileInitialiser, lifecycleListener,
-                        errorListener);
-        return new ConcurrentRollingFileMapper(baseFile, fileMapperFactory, maxFileSize, regionSize, filesToCreateAhead,
-                maxOpenFiles, accessMode, lifecycleListener, errorListener).newOwnerMapper();
+                file -> new ExpandableSizeFileMapper(file, lockFile, minFileSize, maxFileSize, regionSize,
+                        overlapSize, fileInitialiser, lifecycleListener, errorListener) :
+                file -> new FixedSizeFileMapper(file, lockFile, maxFileSize + overlapSize, accessMode,
+                        fileInitialiser, lifecycleListener, errorListener);
+        return new ConcurrentRollingFileMapper(baseFile, fileMapperFactory, maxFileSize, regionSize, overlapSize,
+                filesToCreateAhead, maxOpenFiles, accessMode, lifecycleListener, errorListener).newOwnerMapper();
     }
 
     private PerThreadFileMapper newOwnerMapper() {
@@ -232,8 +250,9 @@ public final class ConcurrentRollingFileMapper implements Describable {
     }
 
     private void validateRegionLength(final int length) {
-        if (length != regionSize) {
-            throw new IllegalArgumentException("Length " + length + " must match region size " + regionSize);
+        if (length != regionSize + overlapSize) {
+            throw new IllegalArgumentException("Length " + length + " must match region size " + regionSize +
+                    " plus overlap size " + overlapSize);
         }
     }
 
@@ -265,6 +284,7 @@ public final class ConcurrentRollingFileMapper implements Describable {
                 .append("|accessMode=").append(accessMode)
                 .append("|maxFileSize=").append(maxFileSize)
                 .append("|regionSize=").append(regionSize)
+                .append("|overlapSize=").append(overlapSize)
                 .append("|filesToCreateAhead=").append(filesToCreateAhead)
                 .append("|maxOpenFiles=").append(maxOpenFiles)
                 .append("|openFiles=").append(openFiles())
@@ -293,9 +313,7 @@ public final class ConcurrentRollingFileMapper implements Describable {
          * @see FileMappers#forThread(FileMapper)
          */
         PerThreadFileMapper newSibling() {
-            if (isClosed()) {
-                throw alreadyClosedException(this);
-            }
+            validateNotClosed(this);
             return new PerThreadFileMapper(false);
         }
 
@@ -314,31 +332,31 @@ public final class ConcurrentRollingFileMapper implements Describable {
         }
 
         @Override
-        public long map(final long position, final int length, final boolean preTouch) {
+        public long map(final long position, final int length, final MappingMode mode) {
             if (position < 0) {
                 return NULL_ADDRESS;
             }
             validateRegionLength(length);
-            if (isClosed()) {
-                throw alreadyClosedException(this);
-            }
+            validateNotClosed(this);
             final int fileIndex = positionToFileIndex(position);
             FileMapper mapperForIndex = borrower.tryAcquire(fileIndex);
             if (mapperForIndex == null) {
-                if (accessMode == AccessMode.READ_ONLY && !getOrCreateFile(fileIndex).exists()) {
+                //NOTE: read-only mappers never create files, read-write ones not when mapping only if the region exists
+                final boolean ifExists = mode == MappingMode.MAP_IF_EXISTS && accessMode != AccessMode.READ_ONLY;
+                if ((ifExists || accessMode == AccessMode.READ_ONLY) && !getOrCreateFile(fileIndex).exists()) {
                     return NULL_ADDRESS;
                 }
                 //NOTE: pre-create next files first, furthest first, before acquiring fileIndex itself: this way
                 //      fileIndex is never exposed to eviction while its own pre-create batch runs, and the nearest
                 //      (soonest-needed) pre-created file ends up most-recently-used, i.e. least likely to be
                 //      evicted under pressure
-                for (int i = filesToCreateAhead; i >= 1; i--) {
+                for (int i = ifExists ? 0 : filesToCreateAhead; i >= 1; i--) {
                     borrower.createIfAbsent(fileIndex + i, fileMapperByIndexFactory);
                 }
                 mapperForIndex = borrower.acquire(fileIndex, fileMapperByIndexFactory);
             }
             try {
-                return mapperForIndex.map(position & positionInFileMask, length, preTouch);
+                return mapperForIndex.map(position & positionInFileMask, length, mode);
             } finally {
                 borrower.release();
             }
@@ -355,6 +373,40 @@ public final class ConcurrentRollingFileMapper implements Describable {
             //NOTE: unmapping needs no file mapper, the mapping outlives the file if it was evicted meanwhile; hence
             //      also thread-safe, e.g. for async unmapping via the owner
             FileChannels.unmap(address, length);
+        }
+
+        @Override
+        public void sync(final long position, final long address, final int offset, final int length) {
+            assert position >= 0;
+            validateNotClosed(this);
+            if (accessMode == AccessMode.READ_ONLY) {
+                return;
+            }
+            final int fileIndex = positionToFileIndex(position);
+            FileMapper mapperForIndex = borrower.tryAcquire(fileIndex);
+            if (mapperForIndex == null) {
+                //NOTE: the file was evicted after mapping, the mapping outliving it, and is opened again for its
+                //      channel, but never created, as it then cannot have been mapped
+                final File file = getOrCreateFile(fileIndex);
+                if (!file.exists()) {
+                    throw new IllegalStateException("File " + file + " of the mapping at position " + position +
+                            " to sync does not exist");
+                }
+                mapperForIndex = borrower.acquire(fileIndex, fileMapperByIndexFactory);
+            }
+            try {
+                mapperForIndex.sync(position & positionInFileMask, address, offset, length);
+            } finally {
+                borrower.release();
+            }
+        }
+
+        @Override
+        public long nextFilePosition(final long position) {
+            assert position >= 0;
+            validateNotClosed(this);
+            return getOrCreateFile(positionToFileIndex(position)).exists()
+                    ? (position & ~positionInFileMask) + maxFileSize : NULL_POSITION;
         }
 
         @Override

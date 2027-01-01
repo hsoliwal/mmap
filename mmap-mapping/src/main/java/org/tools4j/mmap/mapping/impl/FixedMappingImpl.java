@@ -29,18 +29,22 @@ import org.tools4j.mmap.core.buffer.MutableMemoryBuffer;
 import org.tools4j.mmap.core.internal.Closeables;
 import org.tools4j.mmap.core.unsafe.Unsafe;
 import org.tools4j.mmap.mapping.api.AccessMode;
-import org.tools4j.mmap.mapping.api.FixedMapping;
+import org.tools4j.mmap.mapping.api.FixedMutableMapping;
 import org.tools4j.mmap.mapping.unsafe.FileMapper;
 import org.tools4j.mmap.mapping.unsafe.FixedSizeFileMapper;
+import org.tools4j.mmap.mapping.unsafe.MappingMode;
+
+import java.util.Objects;
 
 import static java.util.Objects.requireNonNull;
 import static org.tools4j.mmap.core.internal.Validations.validateNonNegative;
+import static org.tools4j.mmap.core.internal.Validations.validateNotClosed;
 import static org.tools4j.mmap.mapping.api.NullValues.NULL_ADDRESS;
 import static org.tools4j.mmap.mapping.api.NullValues.NULL_POSITION;
 import static org.tools4j.mmap.mapping.impl.Constants.REGION_SIZE_GRANULARITY;
 import static org.tools4j.mmap.mapping.impl.MappingValidations.validateFixedMappingLength;
 
-public class FixedMappingImpl implements FixedMapping {
+public final class FixedMappingImpl implements FixedMutableMapping {
     private final FileMapper fileMapper;
     private final boolean closeFileMapperOnClose;
     private final int fileSize;
@@ -109,7 +113,7 @@ public class FixedMappingImpl implements FixedMapping {
 
     private static long map(final FileMapper fileMapper, final long position, final int length) {
         //NOTE: no pre-touch, the mapping is used by the thread creating it
-        final long address = fileMapper.map(position, length, false);
+        final long address = fileMapper.map(position, length, MappingMode.MAP_OR_CREATE);
         if (address != NULL_ADDRESS) {
             return address;
         }
@@ -157,6 +161,34 @@ public class FixedMappingImpl implements FixedMapping {
     @Override
     public MutableMemoryBuffer buffer() {
         return buffer;
+    }
+
+    @Override
+    public void sync() {
+        validateNotClosed(this);
+        syncFromOffset(0, buffer.capacity());
+    }
+
+    @Override
+    public void sync(final long position) {
+        validateNotClosed(this);
+        final long offset = position - mappedPosition;
+        Objects.checkFromIndexSize(offset, 0, buffer.capacity());
+        syncFromOffset((int) offset, buffer.capacity() - (int) offset);
+    }
+
+    @Override
+    public void sync(final long position, final long length) {
+        validateNotClosed(this);
+        final long offset = position - mappedPosition;
+        Objects.checkFromIndexSize(offset, length, buffer.capacity());
+        syncFromOffset((int) offset, (int) length);
+    }
+
+    private void syncFromOffset(final int offset, final int length) {
+        if (length > 0 && fileMapper.accessMode() != AccessMode.READ_ONLY) {
+            fileMapper.sync(mappedPosition - pageOffset, address() - pageOffset, pageOffset + offset, length);
+        }
     }
 
     @Override

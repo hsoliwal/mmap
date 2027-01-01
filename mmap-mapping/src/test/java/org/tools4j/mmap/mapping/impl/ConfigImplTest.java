@@ -36,6 +36,7 @@ import org.tools4j.mmap.mapping.config.MappingConfigurations;
 import org.tools4j.mmap.mapping.config.MappingStrategyConfig;
 
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -54,12 +55,14 @@ class ConfigImplTest {
 
     @Test
     void asyncMappingConfigImpl() {
-        final AsyncMappingConfigImpl config = new AsyncMappingConfigImpl(3, 8, MAPPING_RUNTIME);
+        final AsyncMappingConfigImpl config = new AsyncMappingConfigImpl(3, 8, MAPPING_RUNTIME, 2_000_000_000L);
         assertSame(config, config.toImmutableConfig());
         assertEquals(config, new AsyncMappingConfigImpl(config));
         assertEquals(config, new AsyncMappingConfigImpl(AsyncMappingConfig.configure()
-                .regionsToMapAhead(3).aheadMappingCacheSize(8).mappingRuntimeSupplier(MAPPING_RUNTIME)));
-        assertEquals("AsyncMappingConfigImpl:regionsToMapAhead=3|aheadMappingCacheSize=8", config.toString());
+                .regionsToMapAhead(3).aheadMappingCacheSize(8).mappingRuntimeSupplier(MAPPING_RUNTIME)
+                .closeTimeout(2, TimeUnit.SECONDS)));
+        assertEquals("AsyncMappingConfigImpl:regionsToMapAhead=3|aheadMappingCacheSize=8|closeTimeout=2s",
+                config.toString());
     }
 
     @Test
@@ -68,17 +71,19 @@ class ConfigImplTest {
         assertEquals(MappingConfigurations.defaultRegionsToMapAhead(), config.regionsToMapAhead());
         assertEquals(MappingConfigurations.defaultAheadMappingCacheSize(), config.aheadMappingCacheSize());
         assertSame(MappingConfigurations.defaultMappingRuntimeSupplier(), config.mappingRuntimeSupplier());
+        assertEquals(MappingConfigurations.MAPPING_CLOSE_TIMEOUT_DEFAULT, config.closeTimeoutNanos());
         assertEquals(config, new AsyncMappingConfigImpl());
     }
 
     @Test
     void asyncUnmappingConfigImpl() {
-        final AsyncUnmappingConfigImpl config = new AsyncUnmappingConfigImpl(16, UNMAPPING_RUNTIME);
+        final AsyncUnmappingConfigImpl config = new AsyncUnmappingConfigImpl(16, UNMAPPING_RUNTIME, 3_000_000L);
         assertSame(config, config.toImmutableConfig());
         assertEquals(config, new AsyncUnmappingConfigImpl(config));
         assertEquals(config, new AsyncUnmappingConfigImpl(AsyncUnmappingConfig.configure()
-                .unmappingCacheSize(16).unmappingRuntimeSupplier(UNMAPPING_RUNTIME)));
-        assertEquals("AsyncUnmappingConfigImpl:unmappingCacheSize=16", config.toString());
+                .unmappingCacheSize(16).unmappingRuntimeSupplier(UNMAPPING_RUNTIME)
+                .closeTimeout(3, TimeUnit.MILLISECONDS)));
+        assertEquals("AsyncUnmappingConfigImpl:unmappingCacheSize=16|closeTimeout=3ms", config.toString());
     }
 
     @Test
@@ -86,17 +91,19 @@ class ConfigImplTest {
         final AsyncUnmappingConfigImpl config = new AsyncUnmappingConfigImpl();
         assertEquals(MappingConfigurations.defaultUnmappingCacheSize(), config.unmappingCacheSize());
         assertSame(MappingConfigurations.defaultUnmappingRuntimeSupplier(), config.unmappingRuntimeSupplier());
+        assertEquals(MappingConfigurations.UNMAPPING_CLOSE_TIMEOUT_DEFAULT, config.closeTimeoutNanos());
         assertEquals(config, new AsyncUnmappingConfigImpl());
     }
 
     @Test
     void mappingStrategyConfigImpl() {
         final MappingStrategyConfigImpl config = new MappingStrategyConfigImpl(4, 2, true,
-                Optional.of(new AsyncMappingConfigImpl(3, 8, MAPPING_RUNTIME)), Optional.empty());
+                Optional.of(new AsyncMappingConfigImpl(3, 8, MAPPING_RUNTIME, 2_000_000_000L)), Optional.empty());
         assertSame(config, config.toImmutableConfig());
         assertEquals(config, new MappingStrategyConfigImpl(config));
         assertEquals("MappingStrategyConfigImpl:cacheSize=4|lruCacheSize=2" +
                 "|deferUnmapping=true|asyncMapping=AsyncMappingConfigImpl:regionsToMapAhead=3|aheadMappingCacheSize=8" +
+                "|closeTimeout=2s" +
                 "|asyncUnmapping=n/a", config.toString());
     }
 
@@ -114,12 +121,12 @@ class ConfigImplTest {
     @Test
     void mappingConfigImpl() {
         final MappingStrategyConfig strategy = MappingStrategyConfig.getDefaultSync().toImmutableConfig();
-        final MappingConfigImpl config = new MappingConfigImpl(0, 4L * REGION_SIZE, REGION_SIZE, true, false, 5, 1,
+        final MappingConfigImpl config = new MappingConfigImpl(0, 4L * REGION_SIZE, REGION_SIZE, 0, true, false, 5, 1,
                 FileInitialiser.ZERO, strategy, LifecycleListener.NO_OP, ErrorListener.NO_OP);
         assertSame(config, config.toImmutableConfig());
         assertEquals(config, new MappingConfigImpl(config));
         assertEquals("MappingConfigImpl:minFileSize=0|maxFileSize=" + 4L * REGION_SIZE + "|regionSize=" + REGION_SIZE +
-                "|expandFile=true" +
+                "|overlapSize=0|expandFile=true" +
                 "|rollFiles=false|maxOpenFiles=5|filesToCreateAhead=1|fileInitialiser=ZERO" +
                 "|mappingStrategy=" + strategy +
                 "|lifecycleListener=LifecycleListener.NO_OP|errorListener=ErrorListener.NO_OP", config.toString());
@@ -131,6 +138,8 @@ class ConfigImplTest {
         final MappingConfig defaults = MappingConfig.getDefault();
         assertEquals(defaults.minFileSize(), config.minFileSize());
         assertEquals(defaults.maxFileSize(), config.maxFileSize());
+        assertEquals(defaults.regionSize(), config.regionSize());
+        assertEquals(defaults.overlapSize(), config.overlapSize());
         assertEquals(defaults.expandFile(), config.expandFile());
         assertEquals(defaults.rollFiles(), config.rollFiles());
         assertEquals(defaults.maxOpenFiles(), config.maxOpenFiles());

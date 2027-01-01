@@ -103,6 +103,17 @@ def libraryProjects = subprojects.findAll { it.name != 'mmap-perf' }
 configure(libraryProjects) {
     apply plugin: 'java-library'
     apply plugin: 'biz.aQute.bnd.builder'
+
+    //no baselining against the previous release: by default, resolving bnd's baseline configuration lists the released
+    //versions on Maven Central, also when the baseline task does not run (e.g. for jacocoTestReport), and a failed
+    //listing disables the repository for the rest of the build, failing later resolutions such as jacoco's; an
+    //explicit dependency, here none, replaces the default one
+    configurations.named('baseline') {
+        dependencies.add(project.dependencies.create(project.files()))
+    }
+    tasks.named('baseline') {
+        enabled = false
+    }
 }
 
 subprojects {
@@ -189,6 +200,8 @@ subprojects {
         enableAssertions = false
         jvmArgs('-Djvm.resource.tracing=false')
         jvmArgs('-Ddisable.thread.safety=true')
+        //options of perf tests, e.g. -Pperf.touchPages=0,1,2
+        project.properties.findAll { it.key.startsWith('perf.') }.each { systemProperty it.key, it.value }
 
         useJUnitPlatform {
             excludeTags = [] as Set // inherited from tasks.withType(Test) above
@@ -251,12 +264,13 @@ subprojects {
             options.addBooleanOption 'html5', true
             options.links("https://docs.oracle.com/en/java/javase/${buildJavaVersion}/docs/api/")
         }
-        //doclint checks the packages that application code uses: in mmap-mapping and mmap-queue the api and config
-        //packages, in mmap-core all packages but internal and impl ones, and all of mmap-perf
+        //doclint checks the packages that application code uses: in mmap-mapping the api and config packages, in
+        //mmap-queue also admin, in mmap-core all packages but internal and impl ones, and all of mmap-perf
         def basePackage = 'org.tools4j.' + project.name.replace('-', '.')
         def doclintPackages = [
                 'mmap-perf': basePackage,
-                'mmap-core': "${basePackage}.*,-${basePackage}.internal,-${basePackage}.buffer.impl"
+                'mmap-core': "${basePackage}.*,-${basePackage}.internal,-${basePackage}.buffer.impl",
+                'mmap-queue': "${basePackage}.api,${basePackage}.config,${basePackage}.admin"
         ].getOrDefault(project.name, "${basePackage}.api,${basePackage}.config")
         options.addBooleanOption('Xdoclint:all', true)
         options.addBooleanOption("Xdoclint/package:${doclintPackages}", true)
@@ -423,6 +437,18 @@ project(':mmap-mapping') {
 }
 
 project(':mmap-queue') {
+    //the command line tool mmap-admin, administering existing queues: run from source with
+    //./gradlew :mmap-queue:run --args='<queue-dir> info', or from installDist's or distZip's bin/mmap-admin; the
+    //library jar is unchanged, the tool's package is not exported to OSGi
+    apply plugin: 'application'
+
+    application {
+        applicationName = 'mmap-admin'
+        mainClass = 'org.tools4j.mmap.queue.tool.QueueAdminTool'
+        applicationDefaultJvmArgs = ['--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED',
+                                     '--enable-native-access=ALL-UNNAMED']
+    }
+
     dependencies {
         api project(':mmap-mapping')
 
@@ -441,7 +467,7 @@ project(':mmap-queue') {
                 Implementation-Title:   mmap
                 Implementation-Vendor:  tools4j.org
                 Implementation-Version: ${projVersion}
-                -exportcontents: org.tools4j.mmap, org.tools4j.mmap.*
+                -exportcontents: !org.tools4j.mmap.queue.tool, org.tools4j.mmap, org.tools4j.mmap.*
                 # Suppress headers that reduce reproducibility.
                 -reproducible: true
                 -noextraheaders: true
@@ -453,6 +479,16 @@ project(':mmap-queue') {
         publishToMavenCentral()
         signAllPublications()
         pom(projectPom)
+    }
+
+    //the distribution of the command line tool, ready to run with its dependencies, published next to the jar as
+    //mmap-queue-<version>-admin.zip
+    publishing {
+        publications.withType(MavenPublication).configureEach {
+            artifact(distZip) {
+                classifier = 'admin'
+            }
+        }
     }
 }
 
@@ -543,6 +579,20 @@ project(':mmap-perf') {
         pom(projectPom)
         pom {
             description = 'Command line benchmark measuring mmap and Chronicle Queue latencies through the same harness'
+        }
+    }
+
+    //scripts in src/dist/bin, e.g. the sync latency matrix mmap-perf-sync, executable also in the zip, whose entries
+    //otherwise get default permissions
+    distributions {
+        main {
+            contents {
+                filesMatching('bin/mmap-perf-sync') {
+                    permissions {
+                        unix('rwxr-xr-x')
+                    }
+                }
+            }
         }
     }
 

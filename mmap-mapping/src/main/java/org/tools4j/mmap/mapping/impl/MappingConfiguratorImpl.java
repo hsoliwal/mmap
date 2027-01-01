@@ -38,6 +38,7 @@ import java.util.function.Consumer;
 import static java.util.Objects.requireNonNull;
 import static org.tools4j.mmap.mapping.impl.MappingConfigDefaults.MAPPING_CONFIG_DEFAULTS;
 import static org.tools4j.mmap.mapping.impl.MappingStrategyConfigDefaults.MAPPING_STRATEGY_CONFIG_DEFAULTS;
+import static org.tools4j.mmap.mapping.impl.MappingValidations.validateConfiguredOverlapSize;
 import static org.tools4j.mmap.mapping.impl.MappingValidations.validateFilesToCreateAhead;
 import static org.tools4j.mmap.mapping.impl.MappingValidations.validateMaxFileSize;
 import static org.tools4j.mmap.mapping.impl.MappingValidations.validateMaxOpenFiles;
@@ -45,10 +46,13 @@ import static org.tools4j.mmap.mapping.impl.MappingValidations.validateMinFileSi
 import static org.tools4j.mmap.mapping.impl.MappingValidations.validateRegionSize;
 
 public class MappingConfiguratorImpl implements MappingConfigurator {
+    /** Overlap size not set, taken from the defaults, unlike {@link #OVERLAP_SIZE_AUTO} */
+    private static final int OVERLAP_SIZE_UNSET = -2;
     protected final MappingConfig defaults;
     protected long minFileSize;
     protected long maxFileSize;
     protected int regionSize;
+    protected int overlapSize;
     protected Boolean expandFile;
     protected Boolean rollFiles;
     protected int maxOpenFiles;
@@ -72,6 +76,7 @@ public class MappingConfiguratorImpl implements MappingConfigurator {
         this.minFileSize = -1;
         this.maxFileSize = 0;
         this.regionSize = 0;
+        this.overlapSize = OVERLAP_SIZE_UNSET;
         this.expandFile = null;
         this.rollFiles = null;
         this.maxOpenFiles = 0;
@@ -119,6 +124,17 @@ public class MappingConfiguratorImpl implements MappingConfigurator {
             regionSize = MappingConfigurations.defaultRegionSize();
         }
         return regionSize;
+    }
+
+    @Override
+    public int overlapSize() {
+        if (overlapSize <= OVERLAP_SIZE_UNSET) {
+            overlapSize = defaults.overlapSize();
+        }
+        if (overlapSize <= OVERLAP_SIZE_UNSET) {
+            overlapSize = OVERLAP_SIZE_AUTO;
+        }
+        return overlapSize;
     }
 
     @Override
@@ -225,6 +241,13 @@ public class MappingConfiguratorImpl implements MappingConfigurator {
     }
 
     @Override
+    public MappingConfigurator overlapSize(final int overlapSize) {
+        validateConfiguredOverlapSize(overlapSize);
+        this.overlapSize = overlapSize;
+        return this;
+    }
+
+    @Override
     public MappingConfigurator expandFile(final boolean expandFile) {
         this.expandFile = expandFile;
         return this;
@@ -289,6 +312,7 @@ public class MappingConfiguratorImpl implements MappingConfigurator {
                 ":minFileSize=" + minFileSize +
                 "|maxFileSize=" + maxFileSize +
                 "|regionSize=" + regionSize +
+                "|overlapSize=" + overlapSize +
                 "|expandFile=" + expandFile +
                 "|rollFiles=" + rollFiles +
                 "|maxOpenFiles=" + maxOpenFiles +

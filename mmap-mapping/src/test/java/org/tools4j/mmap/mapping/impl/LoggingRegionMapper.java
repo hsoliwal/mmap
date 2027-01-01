@@ -27,6 +27,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.tools4j.mmap.mapping.api.AccessMode;
 import org.tools4j.mmap.mapping.api.RegionMetrics;
+import org.tools4j.mmap.mapping.unsafe.MappingMode;
 import org.tools4j.mmap.mapping.unsafe.RegionMapper;
 
 import static java.util.Objects.requireNonNull;
@@ -44,9 +45,9 @@ class LoggingRegionMapper implements RegionMapper {
     }
 
     @Override
-    public long mapInternal(final long position, final int regionSize) {
+    public long mapInternal(final long position, final int regionSize, final MappingMode mode) {
         final boolean cached = isMappedInCache(position);
-        final long address = mapper.mapInternal(position, regionSize);
+        final long address = mapper.mapInternal(position, regionSize, mode);
         LOGGER.info("mapInternal: {} -> @{}{}", position, address, cached ? " (cached)" : "");
         return address;
     }
@@ -60,6 +61,19 @@ class LoggingRegionMapper implements RegionMapper {
     @Override
     public boolean isMappedInCache(final long position) {
         return mapper.isMappedInCache(position);
+    }
+
+    @Override
+    public void sync(final long regionPosition, final long regionAddress, final int offset, final int length) {
+        mapper.sync(regionPosition, regionAddress, offset, length);
+        LOGGER.info("sync: {} -> @{}+{}+{}", regionPosition, regionAddress, offset, length);
+    }
+
+    @Override
+    public long syncRegion(final long position, final int offset, final int length) {
+        final long next = mapper.syncRegion(position, offset, length);
+        LOGGER.info("syncRegion: {} -> {}+{}, next {}", position, offset, length, next);
+        return next;
     }
 
     @Override

@@ -23,13 +23,14 @@
  */
 package org.tools4j.mmap.queue.impl;
 
-import org.tools4j.mmap.mapping.api.ElasticMapping;
+import org.tools4j.mmap.mapping.api.DynamicMapping;
 import org.tools4j.mmap.mapping.api.FileInitialiser;
 import org.tools4j.mmap.mapping.api.Mappings;
 import org.tools4j.mmap.mapping.api.OpenMode;
 import org.tools4j.mmap.mapping.api.PreAccessHook;
 import org.tools4j.mmap.mapping.config.MappingConfig;
 import org.tools4j.mmap.mapping.config.MappingConfigurator;
+import org.tools4j.mmap.queue.config.ChecksumMode;
 import org.tools4j.mmap.queue.config.QueueConfig;
 
 import java.io.File;
@@ -66,10 +67,11 @@ final class EagerReaderMappings implements ReaderMappings {
     };
     private static final FileInitialiser HEADER_FILE_INITIALISER = accessMode -> HEADER_FILE_VALIDATOR;
     private final QueueFiles queueFiles;
-    private final ElasticMapping header;
+    private final DynamicMapping header;
     /** Payload mappings by appender ID, created on first access */
-    private final ElasticMapping[] payloadMappings = new ElasticMapping[Headers.MAX_APPENDERS];
-    private final IntFunction<ElasticMapping> payloadMappingFactory;
+    private final DynamicMapping[] payloadMappings = new DynamicMapping[Headers.MAX_APPENDERS];
+    private final IntFunction<DynamicMapping> payloadMappingFactory;
+    private final boolean checksums;
 
     /**
      * Constructor with queue configuration in effect and mapping configuration functions.
@@ -91,24 +93,35 @@ final class EagerReaderMappings implements ReaderMappings {
         //                 hence the payload file must exist
         final MappingConfig validatingHeaderConfig = MappingConfigurator.configure(headerConfig.apply(queueConfig))
                 .fileInitialiser(HEADER_FILE_INITIALISER);
-        this.header = Mappings.elasticMapping(queueFiles.headerFile(), OpenMode.READ_ONLY_LAZY, validatingHeaderConfig);
-        this.payloadMappingFactory = appenderId -> Mappings.elasticMapping(queueFiles.payloadFile(appenderId),
+        this.header = Mappings.dynamicMapping(queueFiles.headerFile(), OpenMode.READ_ONLY_LAZY, validatingHeaderConfig);
+        this.payloadMappingFactory = appenderId -> Mappings.dynamicMapping(queueFiles.payloadFile(appenderId),
                 OpenMode.READ_ONLY, payloadConfig.apply(queueConfig));
+        this.checksums = queueConfig.checksumMode() == ChecksumMode.ON;
     }
 
     @Override
-    public ElasticMapping header() {
+    public boolean recoveryPending() {
+        return false;
+    }
+
+    @Override
+    public boolean checksums() {
+        return checksums;
+    }
+
+    @Override
+    public DynamicMapping header() {
         return header;
     }
 
     @Override
-    public ElasticMapping payload(final int appenderId) {
-        final ElasticMapping mapping = payloadMappings[appenderId];
+    public DynamicMapping payload(final int appenderId) {
+        final DynamicMapping mapping = payloadMappings[appenderId];
         return mapping != null ? mapping : newPayloadMapping(appenderId);
     }
 
-    private ElasticMapping newPayloadMapping(final int appenderId) {
-        final ElasticMapping mapping = payloadMappingFactory.apply(appenderId);
+    private DynamicMapping newPayloadMapping(final int appenderId) {
+        final DynamicMapping mapping = payloadMappingFactory.apply(appenderId);
         payloadMappings[appenderId] = mapping;
         return mapping;
     }
@@ -123,7 +136,7 @@ final class EagerReaderMappings implements ReaderMappings {
         if (!isClosed()) {
             header.close();
             for (int appenderId = 0; appenderId < payloadMappings.length; appenderId++) {
-                final ElasticMapping mapping = payloadMappings[appenderId];
+                final DynamicMapping mapping = payloadMappings[appenderId];
                 if (mapping != null) {
                     mapping.close();
                     payloadMappings[appenderId] = null;

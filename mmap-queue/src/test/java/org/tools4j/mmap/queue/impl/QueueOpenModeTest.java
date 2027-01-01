@@ -27,18 +27,25 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.tools4j.mmap.mapping.api.OpenMode;
+import org.tools4j.mmap.mapping.api.ReadOnlyOpenMode;
+import org.tools4j.mmap.mapping.api.ReadWriteOpenMode;
 import org.tools4j.mmap.queue.api.Appender;
 import org.tools4j.mmap.queue.api.Move;
 import org.tools4j.mmap.queue.api.Poller;
 import org.tools4j.mmap.queue.api.Queue;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Stream;
 import org.tools4j.mmap.queue.config.QueueConfig;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -53,8 +60,18 @@ class QueueOpenModeTest {
     @TempDir
     Path tempDir;
 
+    /** The open modes requiring an existing queue */
+    static Stream<OpenMode> existingQueueRequiringOpenModes() {
+        return Stream.of(OpenMode.READ_ONLY, OpenMode.READ_WRITE);
+    }
+
+    /** The open modes opening an existing queue without recreating it */
+    static Stream<OpenMode> existingQueueOpenModes() {
+        return Stream.of(OpenMode.READ_ONLY, OpenMode.READ_ONLY_LAZY, OpenMode.READ_WRITE, OpenMode.OPEN_OR_CREATE);
+    }
+
     @ParameterizedTest
-    @EnumSource(value = OpenMode.class, names = {"READ_ONLY", "READ_WRITE"})
+    @MethodSource("existingQueueRequiringOpenModes")
     void openingMissingQueueFails(final OpenMode openMode) {
         final File dir = queueDir();
         assertThrows(IllegalArgumentException.class, () -> Queue.open(dir, openMode));
@@ -62,8 +79,8 @@ class QueueOpenModeTest {
     }
 
     @ParameterizedTest
-    @EnumSource(value = OpenMode.class, names = {"CREATE", "OPEN_OR_CREATE", "RECREATE"})
-    void creatingMissingQueueCreatesDirectory(final OpenMode openMode) {
+    @EnumSource(value = ReadWriteOpenMode.class, names = {"CREATE", "OPEN_OR_CREATE", "RECREATE"})
+    void creatingMissingQueueCreatesDirectory(final ReadWriteOpenMode openMode) {
         final File dir = queueDir();
         try (final Queue queue = Queue.open(dir, openMode)) {
             assertTrue(dir.isDirectory());
@@ -79,13 +96,14 @@ class QueueOpenModeTest {
     }
 
     @Test
-    void creatingQueueInMissingParentFails() {
+    void openingQueueInMissingParentFails() {
         final File dir = tempDir.resolve("missing").resolve("queue").toFile();
         assertThrows(IllegalArgumentException.class, () -> Queue.open(dir, OpenMode.OPEN_OR_CREATE));
+        assertThrows(IllegalArgumentException.class, () -> Queue.open(dir, OpenMode.READ_ONLY_LAZY), "lazy too");
     }
 
     @ParameterizedTest
-    @EnumSource(value = OpenMode.class, names = {"READ_ONLY", "READ_ONLY_LAZY", "READ_WRITE", "OPEN_OR_CREATE"})
+    @MethodSource("existingQueueOpenModes")
     void openingExistingQueueKeepsEntries(final OpenMode openMode) {
         final File dir = queueDir();
         appendTo(dir, OpenMode.CREATE, "first");
@@ -129,16 +147,16 @@ class QueueOpenModeTest {
     }
 
     @ParameterizedTest
-    @EnumSource(value = OpenMode.class, names = {"READ_ONLY", "READ_ONLY_LAZY"})
-    void readOnlyQueueRejectsAppendersAndDoesNotTouchIdPool(final OpenMode openMode) {
+    @EnumSource(ReadOnlyOpenMode.class)
+    void readOnlyQueueRejectsAppendersAndLeavesMetaFileUnchanged(final ReadOnlyOpenMode openMode) throws IOException {
         final File dir = queueDir();
         Queue.open(dir, OpenMode.CREATE).close();
-        final File idPoolFile = new File(dir, dir.getName() + "_ids.mmq");
-        assertTrue(idPoolFile.delete());
+        final Path metaFile = new QueueFiles(dir).metaFile().toPath();
+        final byte[] meta = Files.readAllBytes(metaFile);
         try (final Queue queue = Queue.open(dir, openMode)) {
             assertThrows(IllegalStateException.class, queue::createAppender);
         }
-        assertFalse(idPoolFile.exists());
+        assertArrayEquals(meta, Files.readAllBytes(metaFile));
     }
 
     private File queueDir() {

@@ -1,10 +1,17 @@
 # Benchmarks
+Contents:
+* [Queue latency](#queue-latency)
+* [Durability](#durability)
+* [Before and after a change](#before-and-after-a-change)
+* [Microbenchmarks](#microbenchmarks)
+* [All Linux measurements in one go](#all-linux-measurements-in-one-go)
+
 
 ## Queue latency
 The `mmap-perf` module is a command line benchmark measuring the latency from appending an entry to polling it, with
 concurrent senders and receivers. It runs the mmap queue or
-[Chronicle Queue](https://github.com/OpenHFT/Chronicle-Queue) through the same harness, so you can compare them on
-your own machine.
+[Chronicle Queue](https://github.com/OpenHFT/Chronicle-Queue) through the same harness, so you can compare them on your
+own machine.
 
 Download the distribution `mmap-perf-<version>.zip` from Maven Central (next to the jar of `org.tools4j:mmap-perf`,
 e.g. `mvn dependency:copy -Dartifact=org.tools4j:mmap-perf:<version>:zip -DoutputDirectory=.`) and unzip it, or build
@@ -42,6 +49,12 @@ the latency percentiles of each receiver are printed after the first million (wa
 | `--map-ahead <n>`               | mmap regions to map ahead (async mapping strategies only)    | `4`                |
 | `--reader poller\|iterator`     | mmap only: receivers use a poller or continuous iterator     | `poller`           |
 | `--prefill <mode>`              | mmap only: prefill `none`, `header`, `payload` or `both`     | `none`             |
+| `--checksums <mode>`            | mmap only: store a checksum per message, `on`, `off`, `auto` | `auto`, on on disk |
+| `--sync <mode>`                 | mmap only: sync messages to disk, `on`, `off`, `auto`        | `auto`, on on disk |
+| `--sync-interval <time>`        | mmap only: background sync interval, e.g. `10ms`; `0` syncs only when senders close | `0` |
+| `--sync-request <n>`           | mmap only: senders request a sync after every n messages, `0` for none | `0` |
+| `--durable-only`                | mmap only: receivers read durable messages only, so the latency includes syncing | off |
+| `--syncer-idler <mode>`         | mmap only: how the syncer runtime idles, e.g. `BUSY_SPIN`    | `BACKOFF`          |
 
 Run `--help` for all options. Other mmap settings can be passed as system properties (see `QueueConfigurations`), e.g.
 `java -Dmmap.queue.pollerHeaderRegionCacheSize=4 -jar mmap-perf/build/install/mmap-perf/lib/mmap-perf.jar --queue mmap`.
@@ -49,19 +62,48 @@ Run `--help` for all options. Other mmap settings can be passed as system proper
 Notes:
 * Results depend heavily on the machine: for stable numbers use a quiet machine (or isolated cores), a fast local disk
   or `--dir /dev/shm` on Linux, and enough messages for the JIT to warm up.
+* Durability: with `--sync on --durable-only` and `--sync-request <n>` or a `--sync-interval`, the latency runs from
+  claiming a message to reading it once it is synced to disk, as an application acting on durable messages only sees
+  it. The default syncer idler `BACKOFF` parks up to 1 ms between rounds, which adds up to that much to each sync
+  requested while it parks; for syncing on the hot path try `--syncer-idler BUSY_SPIN`, which costs a CPU. Syncing is
+  meaningless on a memory file system such as tmpfs, where `--sync auto` turns it off: use a `--dir` on disk.
 * `--pin` assigns one CPU per thread from the given CPU list (e.g. `2-7` or `2,4,6,8`; without a list from CPU 2 up to
   the highest online CPU, leaving CPUs 0 and 1 to the OS and other processes), first to the senders, then to the
-  receivers, and the remaining CPUs to the mmap mapping runtime threads. Pinning is supported on Linux only, through FFM on
-  Java 22 or later, otherwise Agrona if on the class path, otherwise the `taskset` command (choose one with
-  `-Dmmap.core.threadAffinity=FFM|AGRONA|TASKSET`, and see [JVM options](jvm-options.md)); elsewhere a warning is
-  logged and threads run unpinned. Pin to isolated cores for the most stable
-  latencies.
+  receivers, and the remaining CPUs to the mmap mapping runtime threads. Pinning is supported on Linux only, through FFM
+  on Java 22 or later, otherwise Agrona if on the class path, otherwise the `taskset` command (choose one with
+  `-Dmmap.core.threadAffinity=FFM|AGRONA|TASKSET`, and see [JVM options](jvm-options.md)); elsewhere a warning is logged
+  and threads run unpinned. Pin to isolated cores for the most stable latencies.
+
+## Durability
+`bin/mmap-perf-sync` in the distribution (or in `mmap-perf/build/install/mmap-perf/bin` after
+`./gradlew :mmap-perf:installDist`) runs a fixed matrix of 66 scenarios measuring the latency of durable messages, in
+about 15 minutes: from claiming a message to reading it once it is synced to disk, with the syncer idling with back-off
+or busy spinning, senders requesting a sync after every message or batch, or the syncer syncing at an interval; one
+sender at 10k, 100k and 1m messages per second or two at 5k, 50k and 500k each; 100-byte messages and some with 1000
+bytes; plus a baseline without syncing. It prints the results as a Markdown table with a column per setting.
+`--bytes 100|1000` and `--speed slow|medium|fast` (comma separated lists) run only part of it, e.g. the fast rates of
+100-byte messages:
+```
+mmap-perf-sync run --dir /data --bytes 100 --speed fast
+```
+Pass a `--dir` on a disk, not on tmpfs. Without arguments it prints its usage and the scenarios. See
+[Queues](queues.md#syncer-runtime-and-latency) for results on a MacBook.
+
+From source, the JUnit performance test `SyncLatencyPerf`
+(`./gradlew :mmap-queue:perfTest --tests "org.tools4j.mmap.queue.perf.SyncLatencyPerf"`) measures the time an appender
+waits until its entries are durable, through `Appender.sync(..)` or by spinning on `isSynced()`. `SyncedPageTouchPerf`
+(`./gradlew :mmap-mapping:perfTest --tests "org.tools4j.mmap.mapping.perf.SyncedPageTouchPerf"`, optionally with
+`-Pperf.touchPages=0,1,2,4`) measures writes and reads next to pages just synced, which Linux write-protects when
+writing them back, with the given numbers of pages nearest to the appender touched after each sync, through the
+appender's mapping or the syncer's.
 
 ## Before and after a change
-To compare the mmap queue before and after a change, `mmap-perf/perf-baseline.sh run` (from source) runs a fixed set
-of scenarios several times and summarises them; `mmap-perf/perf-baseline.sh compare <before> <after>` prints two runs
-side by side, and `compare <before>... -- <after>...` pools several runs per side, so that the spread between runs
-shows how large a change must be to be real. Without arguments it prints its usage.
+To compare the mmap queue before and after a change, `mmap-perf/perf-baseline.sh run` (from source) runs a fixed set of
+scenarios several times and summarises them (one receiver each, so that the busy-spinning threads leave CPUs to the
+mapping runtime, JIT and GC; two senders and two receivers only with 6 CPUs or more);
+`mmap-perf/perf-baseline.sh compare <before> <after>` prints two runs side by side, and
+`compare <before>... -- <after>...` pools several runs per side, so that the spread between runs shows how large a
+change must be to be real. Without arguments it prints its usage.
 
 ## Microbenchmarks
 `mmap-perf` also contains [JMH](https://github.com/openjdk/jmh) microbenchmarks of the library's internals, e.g. the
@@ -77,3 +119,29 @@ benchmarks, or only those named, and prints one table. It measures the memory bu
 implementations with `--with`: the memory buffers without the alignment check of ordered accesses or with FFM,
 Agrona, Chronicle, Netty with and without Unsafe, the fastest prototype of the earlier benchmarks, the JDK's
 `ByteBuffer`, or all. Without arguments it prints its usage.
+
+`FileExtensionBenchmark` compares the file initialiser `ZERO` allocating new file space with `fallocate` against
+writing zeros, with `LAZY` for reference: each operation extends a file by one 2 MB region and writes to each new page
+through a mapping, single shots of 64 regions, so the score divided by 64 is the time per region. It needs Linux with
+Java 22 or later, where `ZERO_FALLOCATE` calls `fallocate` (see [Zero fill](jvm-options.md#zero-fill)); elsewhere it
+writes zeros as well:
+```
+./gradlew :mmap-perf:jmh -Pjmh='FileExtensionBenchmark'
+```
+
+## All Linux measurements in one go
+`mmap-perf/linux-perf.sh run` (from source, Linux, Java 25) runs the measurements above that depend on Linux in one
+go: queue latency on disk, `/dev/shm`, `tmpfs` with `huge=always`, and `hugetlbfs` (huge pages, pre-touching), the
+cost of syncing and checksums, the latency of durable messages, zero fill and checksums; the JMH matrix and mmap
+against Chronicle Queue only when named. It writes the results, a `summary.md` comparing the runs, and an archive
+of both to `mmap-perf/results/linux-perf/<timestamp>`:
+```
+sudo mmap-perf/linux-perf-setup.sh setup        # huge pages, the tmpfs mounts and SMT off, needs root
+mmap-perf/linux-perf.sh run                     # about 2.5 hours, --quick about half
+mmap-perf/linux-perf.sh run --dry-run           # only prints what would run, and the estimated time
+sudo mmap-perf/linux-perf-setup.sh teardown
+```
+Without the setup, the runs needing its file systems are skipped with a warning naming the reason, or run on other
+mounts given by environment variables. It first prints what runs and what is skipped; given the output directory of
+an interrupted run with `--out`, it continues where that stopped, and `summary <dir>` writes the summary and the
+archive of what an interrupted run has done so far. Without arguments it prints its usage.

@@ -26,15 +26,14 @@ package org.tools4j.mmap.queue.impl;
 import org.tools4j.mmap.core.base.Describable;
 import org.tools4j.mmap.core.base.LifecycleListener;
 import org.tools4j.mmap.core.buffer.MemoryBuffer;
-import org.tools4j.mmap.core.buffer.MemoryBufferFlyweight;
-import org.tools4j.mmap.core.buffer.MemoryBuffers;
 import org.tools4j.mmap.core.internal.Closeables;
-import org.tools4j.mmap.mapping.api.ElasticMapping;
+import org.tools4j.mmap.mapping.api.DynamicMapping;
 import org.tools4j.mmap.queue.api.Entry;
 import org.tools4j.mmap.queue.api.EntryIterator;
 import org.tools4j.mmap.queue.api.Index;
 import org.tools4j.mmap.queue.api.IterableContext;
 import org.tools4j.mmap.queue.api.IterationMode;
+import org.tools4j.mmap.queue.api.SyncState;
 
 import java.util.Iterator;
 import java.util.NoSuchElementException;
@@ -49,15 +48,18 @@ final class EntryIteratorImpl implements EntryIterator, Describable {
     private final String queueName;
     private final ReaderMappings mappings;
     private final Runnable onClose;
+    private final DurableLimit durableLimit;
     private final LifecycleListener lifecycleListener;
     private final IterableContextImpl context;
 
     EntryIteratorImpl(final String queueName, final ReaderMappings mappings, final Runnable onClose,
+                      final DurableLimit durableLimit,
                       final LifecycleListener lifecycleListener) {
         try {
             this.queueName = requireNonNull(queueName);
             this.mappings = requireNonNull(mappings);
             this.onClose = requireNonNull(onClose);
+            this.durableLimit = requireNonNull(durableLimit);
             this.lifecycleListener = requireNonNull(lifecycleListener);
             this.context = new IterableContextImpl(this);
         } catch (final Throwable t) {
@@ -89,6 +91,23 @@ final class EntryIteratorImpl implements EntryIterator, Describable {
     }
 
     @Override
+    public boolean durableOnly() {
+        return durableLimit.durableOnly();
+    }
+
+    @Override
+    public long durableIndex() {
+        checkNotClosed();
+        return durableLimit.durability().durableIndex();
+    }
+
+    @Override
+    public SyncState syncState() {
+        checkNotClosed();
+        return durableLimit.durability().syncState();
+    }
+
+    @Override
     public boolean isClosed() {
         return mappings.isClosed();
     }
@@ -114,11 +133,10 @@ final class EntryIteratorImpl implements EntryIterator, Describable {
         static final int CLOSED = 0;
         final EntryIteratorImpl iterator;
         final ReaderMappings mappings;
-        final MemoryBufferFlyweight buffer = MemoryBuffers.flyweight();
+        final EntryFlyweight entry = new EntryFlyweight();
         long startIndex;
         int increment;
         boolean continuous;
-        long index;
         long nextIndex;
         long nextHeader;
         long maxIndex;
@@ -128,7 +146,6 @@ final class EntryIteratorImpl implements EntryIterator, Describable {
             this.mappings = requireNonNull(iterator.mappings);
             this.startIndex = Index.NULL;
             this.increment = CLOSED;
-            this.index = Index.NULL;
             this.nextIndex = Index.NULL;
             this.nextHeader = NULL_HEADER;
             this.maxIndex = Index.NULL;
@@ -142,9 +159,9 @@ final class EntryIteratorImpl implements EntryIterator, Describable {
             this.startIndex = actualStartIndex(index);
             this.increment = FORWARD;
             this.continuous = false;
-            this.index = Index.NULL;
             this.nextIndex = Index.NULL;
             this.nextHeader = NULL_HEADER;
+            this.entry.unwrap();
             return this;
         }
 
@@ -155,9 +172,15 @@ final class EntryIteratorImpl implements EntryIterator, Describable {
             if (index < Index.LAST) {
                 throw invalidIndexException(iterator.iteratorName(), index);
             }
-            final ElasticMapping header = mappings.header();
-            final long lastIndex = header != null ?
-                    Headers.binarySearchLastIndex(header, Math.max(maxIndex, Index.FIRST)) : Index.NULL;
+            final DynamicMapping header = mappings.header();
+            final long lastIndex;
+            if (header == null) {
+                lastIndex = Index.NULL;
+            } else if (iterator.durableLimit.durableOnly()) {
+                lastIndex = iterator.durableLimit.durableIndex();
+            } else {
+                lastIndex = Headers.binarySearchLastIndex(header, Math.max(maxIndex, Index.FIRST));
+            }
             return lastIndex != Index.NULL ? (index == Index.LAST ? lastIndex : lastIndex + 1) : Index.FIRST;
         }
 
@@ -168,7 +191,7 @@ final class EntryIteratorImpl implements EntryIterator, Describable {
             }
             nextIndex = startIndex;
             nextHeader = NULL_HEADER;
-            index = Index.NULL;
+            entry.unwrap();
             return this;
         }
 
@@ -218,8 +241,9 @@ final class EntryIteratorImpl implements EntryIterator, Describable {
             if (hdr != NULL_HEADER) {
                 return true;
             }
-            final ElasticMapping header = mappings.header();
-            hdr = header != null ? Headers.moveAndGetHeader(header, next) : NULL_HEADER;
+            final DynamicMapping header = mappings.header();
+            hdr = header != null && iterator.durableLimit.covers(next) ? Headers.moveAndGetHeader(header, next) :
+                    NULL_HEADER;
             if (hdr != NULL_HEADER) {
                 updateMaxIndex(next);
                 nextHeader = hdr;
@@ -235,36 +259,30 @@ final class EntryIteratorImpl implements EntryIterator, Describable {
         @Override
         public Entry next() {
             if (hasNext()) {
-                final int inc = increment;
-                final long cur = moveToNextAndInitPayload(nextIndex, nextHeader);
-                final long next = cur + inc;
-                index = cur;
-                nextIndex = inc != 0 && next >= Index.FIRST && next <= Index.MAX ? next : Index.NULL;
+                final long cur = nextIndex;
+                initEntry(nextHeader, cur);
+                final long next = cur + increment;
+                nextIndex = next >= Index.FIRST && next <= Index.MAX ? next : Index.NULL;
                 nextHeader = NULL_HEADER;
                 return this;
             }
             throw new NoSuchElementException();
         }
 
-        private long moveToNextAndInitPayload(final long index, final long hdr) {
-            if (hdr == NULL_HEADER) {
-                buffer.unwrap();
-                return Index.NULL;
-            }
-            final int appenderId = Headers.appenderId(hdr);
-            final long position = Headers.payloadPosition(hdr);
-            final ElasticMapping payload = mappings.payload(appenderId);
-            if (!payload.moveTo(position)) {
+        private void initEntry(final long header, final long index) {
+            assert header != NULL_HEADER : "header must not be null";
+            final int appenderId = Headers.appenderId(header);
+            final long position = Headers.payloadPosition(header);
+            final DynamicMapping payload = mappings.payload(appenderId);
+            if (!payload.moveTo(position, DynamicMapping.STRETCH_LENGTH)) {
                 throw payloadMoveException(iterator, appenderId, position);
             }
-            final int size = payload.buffer().getInt(0);
-            buffer.wrap(payload.buffer(), Integer.BYTES, size);
-            return index;
+            entry.wrap(payload.buffer(), index, mappings.checksums());
         }
 
         @Override
         public MemoryBuffer buffer() {
-            return buffer;
+            return entry.buffer();
         }
 
         @Override
@@ -274,7 +292,17 @@ final class EntryIteratorImpl implements EntryIterator, Describable {
 
         @Override
         public long index() {
-            return index;
+            return entry.index();
+        }
+
+        @Override
+        public int storedChecksum() {
+            return entry.storedChecksum();
+        }
+
+        @Override
+        public int computeChecksum() {
+            return entry.computeChecksum();
         }
 
         @Override
@@ -285,8 +313,7 @@ final class EntryIteratorImpl implements EntryIterator, Describable {
         @Override
         public void close() {
             if (!isClosed()) {
-                buffer.unwrap();
-                index = Index.NULL;
+                entry.unwrap();
                 startIndex = Index.NULL;
                 nextIndex = Index.NULL;
                 increment = CLOSED;
@@ -298,9 +325,9 @@ final class EntryIteratorImpl implements EntryIterator, Describable {
         public String toString() {
             return "IterableContextImpl" +
                     ":queue=" + iterator.queueName +
-                    "|startIndex=" + startIndex +
-                    "|index=" + index +
                     "|mode=" + mode() +
+                    "|startIndex=" + startIndex +
+                    "|" + entry.toString("") +
                     "|closed=" + isClosed();
         }
     }

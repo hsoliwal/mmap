@@ -1,14 +1,32 @@
 # Memory buffers
+Contents:
+* [Introduction](#introduction)
+* [Quick example](#quick-example)
+* [Comparison with other buffers](#comparison-with-other-buffers)
+  * [Features & Characteristics](#features--characteristics)
+  * [Safety & Exceptions](#safety--exceptions)
+
+## Introduction
 Package `org.tools4j.mmap.core.buffer` of `mmap-core`, with `MemoryBuffers` as the entry point:
 * flyweights wrapping direct memory, byte buffers and arrays, and buffers of fixed or expandable capacity, on the heap
   or direct
+* slices sharing a range of another buffer's memory (`slice(..)`), read-only views that writes cannot get through, not
+  even after a cast (`readOnly(..)`), and copies in the same kind of memory, heap or direct, with ordered access
+  (`copyOf(..)`)
+* the array or byte buffer holding a buffer's memory (`byteArray()`, `longArray()`, `byteBuffer()`, with `wrapOffset()`
+  the offset of index 0 in it), to pass it to APIs taking arrays or byte buffers, such as channels; like `address()`
+  for direct memory, it gives access to the memory itself, also of a read-only buffer
 * little endian unless another byte order is given, all accesses bounds checked
-* ordered and atomic accesses (`putLongRelease`, `getLongAcquire`, `compareAndSetLong`, ...) on direct memory and on
-  heap memory backed by a `long[]`, as allocated by `MemoryBuffers.allocate(..)`, at naturally aligned positions
+* ordered and atomic accesses (`putLongRelease`, `getLongAcquire`, `compareAndSetLong`, `getAndBitwiseOrLong`, ...) on
+  direct memory and on heap memory backed by a `long[]`, as allocated by `MemoryBuffers.allocateHeap(..)`, at naturally
+  aligned positions
 * memory access through `jdk.internal.misc.Unsafe` by default, or through the Foreign Function and Memory API on
   Java 22 or later with `-Dmmap.core.memoryAccess=FFM` (plus `--enable-native-access=ALL-UNNAMED` to avoid a warning,
   and `--add-opens=java.base/java.nio=ALL-UNNAMED` to access byte buffers without allocating, see
   [JVM options](jvm-options.md))
+* CRC-32 and CRC-32C checksums over a range of a buffer with `Checksums`, chaining like zlib's `crc32()`, through the
+  JDK's intrinsics for direct memory without allocating (see [JVM options](jvm-options.md)), otherwise computed in
+  Java; queues use CRC-32C for their entry checksums
 * configuration shared by all modules, e.g. the default error listener (`mmap.core.errorListener`), in
   `org.tools4j.mmap.core.config.CoreConfigurations`
 
@@ -22,10 +40,21 @@ if (buffer.getLongAcquire(0) == 1) {
     long value = buffer.getLong(8);//42
 }
 
-//a flyweight wraps existing memory without copying, and can be wrapped again
+//a buffer over an existing array or byte buffer, sharing its memory; ordered access to more than single bytes needs
+//direct memory or a long[], since byte[] elements have no guaranteed alignment
+MutableMemoryBuffer bytes = MemoryBuffers.wrap(new byte[16]);
+bytes.putLong(0, 42);
+
+//a flyweight wraps existing memory without copying, and can be wrapped again, allocating nothing
 MemoryBufferFlyweight flyweight = MemoryBuffers.flyweight();
 flyweight.wrap(new byte[16]);
 flyweight.putInt(0, 7);
+
+//a slice shares a range of another buffer's memory, a read-only view can't be written through, not even after a
+//cast, and a copy is new memory of the same kind with ordered access, writable also as a copy of a read-only buffer
+MutableMemoryBuffer record = MemoryBuffers.slice(buffer, 8, 16);
+MemoryBuffer view = MemoryBuffers.readOnly(buffer, 8, 16);
+MutableMemoryBuffer copy = MemoryBuffers.copyOf(view);
 ```
 
 ## Comparison with other buffers
@@ -45,11 +74,13 @@ and the JDK's `ByteBuffer`, as of Agrona 2.7.1, Chronicle Bytes 2026.4 and Netty
 | Alignment | ✅<br>direct, also expandable and kept when growing<p><sub>(8 bytes by default, or any multiple of 8)</sub> |  ☑️<br>direct only<br><br><br><p><sub>(expandable ones are not aligned)</sub> | – | ☑️<br>pooled&nbsp;direct&nbsp;only<br>also&nbsp;when&nbsp;growing<br><br><p><sub>(opt-in, not with the default allocator)</sub> | ☑️<br>direct only<br><br><br><p><sub>via `alignedSlice(..)`</sub> |
 | Byte&nbsp;order | little endian,<br>any per call | native,<br>any per call | native | big endian,<br><sub>or `…LE` methods</sub> | big endian,<br>any per buffer |
 | Ordered&nbsp;int/long | ✅<br>opaque, acquire/release, volatile | ✅<br>opaque, acquire/release, volatile | ☑️<br><br>ordered write,<br>volatile | – | – |
-| Atomic&nbsp;int/long | ✅<br>CAS, compare-and-exchange, get-and-add/set | ✅<br>CAS, compare-and-exchange, get-and-add/set | ✅<br>CAS, add-and-get, test-and-set<br>&nbsp; | – | – |
-| Volatile&nbsp;byte/short/char | ✅ | ✅ | ✅<br><sub>(byte/short)</sub> | – | – |
+| Atomic&nbsp;int/long | ✅<br>CAS, compare-and-exchange<sup>1</sup>, get-and-add/set, get-and-bitwise-or/and/xor<sup>1</sup> | ✅<br>CAS, compare-and-exchange, get-and-add/set | ✅<br>CAS, add-and-get, test-and-set<br>&nbsp; | – | – |
+| Ordered&nbsp;byte/short/char | ✅<br>opaque, acquire/release, volatile | ☑️<br>volatile | ☑️<br>volatile<br><sub>(byte/short)</sub> | – | – |
 | Ordered&nbsp;on&nbsp;heap | <sub>`long[]`<br>(aligned)</sub> | <sub>`byte[]`<br>(unaligned)</sub> | <sub>`byte[]`<br>(unaligned)</sub> | – | – |
 | Memory&nbsp;freed&nbsp;by | garbage collector | garbage collector | reference counting | reference counting | garbage collector |
 | Access&nbsp;through | Unsafe or FFM | Unsafe | Unsafe | var handles<br><sub>(Java 24+ default)</sub><br>or Unsafe | JDK |
+
+<sup>1</sup> also with acquire or release semantics
 
 ### Safety & Exceptions
 | On misuse | mmap-core<br>`MemoryBuffer` | Agrona<br>`UnsafeBuffer` | Chronicle<br>`Bytes` | Netty<br>`ByteBuf` | JDK<br>`ByteBuffer` |

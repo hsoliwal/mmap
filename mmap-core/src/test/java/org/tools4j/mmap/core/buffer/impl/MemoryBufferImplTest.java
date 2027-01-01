@@ -50,6 +50,9 @@ import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -252,6 +255,105 @@ class MemoryBufferImplTest {
 
     @ParameterizedTest
     @EnumSource(TestMemory.class)
+    void orderedAccessToSmallTypesWorksInEveryMode(final TestMemory memory) {
+        if (!memory.orderedAccess) {
+            return;
+        }
+        final MutableMemoryBuffer buffer = memory.create(CAPACITY);
+        buffer.putByteOpaque(3, (byte) 5);
+        assertEquals((byte) 5, buffer.getByteOpaque(3));
+        buffer.putByteRelease(3, (byte) 6);
+        assertEquals((byte) 6, buffer.getByteAcquire(3));
+        buffer.putShortOpaque(2, (short) 0x0102);
+        assertEquals((short) 0x0102, buffer.getShortOpaque(2));
+        buffer.putShortRelease(2, (short) 0x0304);
+        assertEquals((short) 0x0304, buffer.getShortAcquire(2));
+        buffer.putShortRelease(2, (short) 0x0102, BIG_ENDIAN);
+        assertEquals((short) 0x0201, buffer.getShortOpaque(2));
+        assertEquals((short) 0x0102, buffer.getShortAcquire(2, BIG_ENDIAN));
+        buffer.putCharOpaque(4, (char) 0x0102);
+        assertEquals((char) 0x0102, buffer.getCharOpaque(4));
+        buffer.putCharRelease(4, (char) 0x0304);
+        assertEquals((char) 0x0304, buffer.getCharAcquire(4));
+        buffer.putCharOpaque(4, (char) 0x0102, BIG_ENDIAN);
+        assertEquals((char) 0x0201, buffer.getCharAcquire(4));
+        assertEquals((char) 0x0102, buffer.getCharOpaque(4, BIG_ENDIAN));
+    }
+
+    @ParameterizedTest
+    @EnumSource(TestMemory.class)
+    void compareAndExchangeWithAcquireOrReleaseReturnsTheValueFound(final TestMemory memory) {
+        if (!memory.orderedAccess) {
+            return;
+        }
+        final MutableMemoryBuffer buffer = memory.create(CAPACITY);
+        buffer.putLong(8, 7);
+        assertEquals(7, buffer.compareAndExchangeLongAcquire(8, 7, 9));
+        assertEquals(9, buffer.compareAndExchangeLongAcquire(8, 7, 10));
+        assertEquals(9, buffer.compareAndExchangeLongRelease(8, 9, 11));
+        assertEquals(11, buffer.compareAndExchangeLongRelease(8, 9, 12));
+        assertEquals(11, buffer.getLong(8));
+        buffer.putLong(8, 1, BIG_ENDIAN);
+        assertEquals(1, buffer.compareAndExchangeLongAcquire(8, 1, 2, BIG_ENDIAN));
+        assertEquals(2, buffer.compareAndExchangeLongRelease(8, 2, 3, BIG_ENDIAN));
+        assertEquals(Long.reverseBytes(3), buffer.getLong(8));
+
+        buffer.putInt(4, 7);
+        assertEquals(7, buffer.compareAndExchangeIntAcquire(4, 7, 9));
+        assertEquals(9, buffer.compareAndExchangeIntAcquire(4, 7, 10));
+        assertEquals(9, buffer.compareAndExchangeIntRelease(4, 9, 11));
+        assertEquals(11, buffer.compareAndExchangeIntRelease(4, 9, 12));
+        assertEquals(11, buffer.getInt(4));
+        buffer.putInt(4, 1, BIG_ENDIAN);
+        assertEquals(1, buffer.compareAndExchangeIntAcquire(4, 1, 2, BIG_ENDIAN));
+        assertEquals(2, buffer.compareAndExchangeIntRelease(4, 2, 3, BIG_ENDIAN));
+        assertEquals(Integer.reverseBytes(3), buffer.getInt(4));
+    }
+
+    @ParameterizedTest
+    @EnumSource(TestMemory.class)
+    void bitwiseOperationsReturnThePreviousValueInEveryMode(final TestMemory memory) {
+        if (!memory.orderedAccess) {
+            return;
+        }
+        final MutableMemoryBuffer buffer = memory.create(CAPACITY);
+        buffer.putLong(8, 0b1100);
+        assertEquals(0b1100, buffer.getAndBitwiseOrLong(8, 0b0011));
+        assertEquals(0b1111, buffer.getAndBitwiseAndLong(8, 0b0110));
+        assertEquals(0b0110, buffer.getAndBitwiseXorLong(8, 0b0101));
+        assertEquals(0b0011, buffer.getAndBitwiseOrLongAcquire(8, 1L << 40));
+        assertEquals(0b0011 | 1L << 40, buffer.getAndBitwiseAndLongAcquire(8, ~0b0001L));
+        assertEquals(0b0010 | 1L << 40, buffer.getAndBitwiseXorLongAcquire(8, 1L << 40));
+        assertEquals(0b0010, buffer.getAndBitwiseOrLongRelease(8, 0b1000));
+        assertEquals(0b1010, buffer.getAndBitwiseAndLongRelease(8, 0b1000));
+        assertEquals(0b1000, buffer.getAndBitwiseXorLongRelease(8, -1L));
+        assertEquals(~0b1000L, buffer.getLong(8));
+        buffer.putLong(8, 0x0100, BIG_ENDIAN);
+        assertEquals(0x0100, buffer.getAndBitwiseOrLong(8, 0x0001, BIG_ENDIAN));
+        assertEquals(0x0101, buffer.getAndBitwiseAndLongAcquire(8, 0x00FF, BIG_ENDIAN));
+        assertEquals(0x0001, buffer.getAndBitwiseXorLongRelease(8, 0x0003, BIG_ENDIAN));
+        assertEquals(0x0002, buffer.getLong(8, BIG_ENDIAN));
+
+        buffer.putInt(4, 0b1100);
+        assertEquals(0b1100, buffer.getAndBitwiseOrInt(4, 0b0011));
+        assertEquals(0b1111, buffer.getAndBitwiseAndInt(4, 0b0110));
+        assertEquals(0b0110, buffer.getAndBitwiseXorInt(4, 0b0101));
+        assertEquals(0b0011, buffer.getAndBitwiseOrIntAcquire(4, 1 << 20));
+        assertEquals(0b0011 | 1 << 20, buffer.getAndBitwiseAndIntAcquire(4, ~0b0001));
+        assertEquals(0b0010 | 1 << 20, buffer.getAndBitwiseXorIntAcquire(4, 1 << 20));
+        assertEquals(0b0010, buffer.getAndBitwiseOrIntRelease(4, 0b1000));
+        assertEquals(0b1010, buffer.getAndBitwiseAndIntRelease(4, 0b1000));
+        assertEquals(0b1000, buffer.getAndBitwiseXorIntRelease(4, -1));
+        assertEquals(~0b1000, buffer.getInt(4));
+        buffer.putInt(4, 0x0100, BIG_ENDIAN);
+        assertEquals(0x0100, buffer.getAndBitwiseOrInt(4, 0x0001, BIG_ENDIAN));
+        assertEquals(0x0101, buffer.getAndBitwiseAndIntAcquire(4, 0x00FF, BIG_ENDIAN));
+        assertEquals(0x0001, buffer.getAndBitwiseXorIntRelease(4, 0x0003, BIG_ENDIAN));
+        assertEquals(0x0002, buffer.getInt(4, BIG_ENDIAN));
+    }
+
+    @ParameterizedTest
+    @EnumSource(TestMemory.class)
     void orderedAccessToMultiByteValuesOfByteArrayMemoryIsUnsupported(final TestMemory memory) {
         if (memory.orderedAccess) {
             return;
@@ -265,8 +367,16 @@ class MemoryBufferImplTest {
         assertThrows(UnsupportedOperationException.class, () -> buffer.getIntAcquire(8));
         assertThrows(UnsupportedOperationException.class, () -> buffer.getShortVolatile(8));
         assertThrows(UnsupportedOperationException.class, () -> buffer.putCharVolatile(8, 'x'));
+        assertThrows(UnsupportedOperationException.class, () -> buffer.getShortAcquire(8));
+        assertThrows(UnsupportedOperationException.class, () -> buffer.putCharRelease(8, 'x'));
+        assertThrows(UnsupportedOperationException.class, () -> buffer.compareAndExchangeIntAcquire(8, 0, 1));
+        assertThrows(UnsupportedOperationException.class, () -> buffer.getAndBitwiseOrLong(8, 1));
         buffer.putByteVolatile(3, (byte) 5);
         assertEquals((byte) 5, buffer.getByteVolatile(3));
+        buffer.putByteRelease(3, (byte) 6);
+        assertEquals((byte) 6, buffer.getByteAcquire(3));
+        buffer.putByteOpaque(3, (byte) 7);
+        assertEquals((byte) 7, buffer.getByteOpaque(3));
         final MemoryBufferFlyweight range = MemoryBuffers.flyweight();
         range.wrap(buffer, 8, 16);
         assertThrows(UnsupportedOperationException.class, () -> range.getLongAcquire(0), "range");
@@ -281,11 +391,13 @@ class MemoryBufferImplTest {
         assertThrows(IllegalStateException.class, () -> buffer.getLongVolatile(0));
         assertThrows(IllegalStateException.class, () -> buffer.compareAndSetInt(0, 0, 1));
         assertThrows(IllegalStateException.class, () -> buffer.putShortVolatile(0, (short) 1));
+        assertThrows(IllegalStateException.class, () -> buffer.getCharAcquire(0));
+        assertThrows(IllegalStateException.class, () -> buffer.getAndBitwiseAndIntRelease(0, 1));
         buffer.putLongVolatile(7, LONG);
         assertEquals(LONG, buffer.getLong(7));
         buffer.putByteVolatile(0, (byte) 1);
 
-        buffer.wrap(MemoryBuffers.allocate(CAPACITY), 4, CAPACITY - 8);
+        buffer.wrap(MemoryBuffers.allocateHeap(CAPACITY), 4, CAPACITY - 8);
         assertEquals(4, buffer.alignment());
         assertThrows(IllegalStateException.class, () -> buffer.getLongAcquire(0));
         assertTrue(buffer.compareAndSetInt(0, 0, 1));
@@ -297,7 +409,7 @@ class MemoryBufferImplTest {
 
     @Test
     void propertiesOfTheTestMemorys() {
-        final MutableMemoryBuffer heap = MemoryBuffers.allocate(CAPACITY);
+        final MutableMemoryBuffer heap = MemoryBuffers.allocateHeap(CAPACITY);
         assertFalse(heap.isDirect());
         assertFalse(heap.isReadOnly());
         assertEquals(MemoryBinding.FIXED, heap.binding());
@@ -306,8 +418,8 @@ class MemoryBufferImplTest {
         assertTrue(direct.isDirect());
         assertEquals(MemoryBinding.FIXED, direct.binding());
         assertThat(direct.alignment()).isGreaterThanOrEqualTo(Long.BYTES);
-        assertEquals(MemoryBinding.EXPANDABLE, MemoryBuffers.expandable(CAPACITY).binding());
-        assertFalse(MemoryBuffers.expandable(CAPACITY).isDirect());
+        assertEquals(MemoryBinding.EXPANDABLE, MemoryBuffers.expandableHeap(CAPACITY).binding());
+        assertFalse(MemoryBuffers.expandableHeap(CAPACITY).isDirect());
         assertEquals(MemoryBinding.EXPANDABLE, MemoryBuffers.expandableDirect(CAPACITY).binding());
         assertTrue(MemoryBuffers.expandableDirect(CAPACITY).isDirect());
         assertEquals(17 * Long.BYTES, MemoryBuffers.wrap(new long[17]).capacity());
@@ -317,8 +429,74 @@ class MemoryBufferImplTest {
         assertEquals(MemoryBinding.FIXED, MemoryBuffers.EMPTY.binding());
         assertEquals(MemoryAccessMode.valueOf(System.getProperty("mmap.core.memoryAccess", "UNSAFE")),
                 MemoryAccessMode.inUse());
-        assertThrows(IllegalArgumentException.class, () -> MemoryBuffers.allocate(-1));
+        assertThrows(IllegalArgumentException.class, () -> MemoryBuffers.allocateHeap(-1));
         assertThrows(IndexOutOfBoundsException.class, () -> MemoryBuffers.wrap(new long[2], 1, 2));
+    }
+
+    @Test
+    void wrapsByteArraysSharingTheirMemoryWithPlainAccessOnly() {
+        final byte[] array = new byte[16];
+        final MutableMemoryBuffer buffer = MemoryBuffers.wrap(array);
+        assertEquals(MemoryBinding.FIXED, buffer.binding());
+        assertEquals(16, buffer.capacity());
+        assertFalse(buffer.isDirect());
+        assertFalse(buffer.isReadOnly());
+        assertEquals(1, buffer.alignment());
+        buffer.putInt(0, 0x04030201);
+        assertArrayEquals(new byte[] {1, 2, 3, 4}, Arrays.copyOf(array, 4), "little endian, in the array");
+        assertThrows(UnsupportedOperationException.class, () -> buffer.getLongAcquire(8));
+        assertThrows(UnsupportedOperationException.class, () -> buffer.compareAndSetInt(8, 0, 1));
+        buffer.putByteRelease(15, (byte) 9);
+        assertEquals(9, array[15], "single bytes support ordered access");
+
+        final MutableMemoryBuffer range = MemoryBuffers.wrap(array, 2, 4);
+        assertEquals(4, range.capacity());
+        assertEquals(2, range.wrapOffset());
+        assertEquals(3, range.getByte(0));
+        range.putByte(3, (byte) 7);
+        assertEquals(7, array[5]);
+        assertThrows(IndexOutOfBoundsException.class, () -> range.getByte(4));
+        assertThrows(IndexOutOfBoundsException.class, () -> MemoryBuffers.wrap(array, 10, 7));
+        assertThrows(UnsupportedOperationException.class, () -> ((MemoryBufferFlyweight) range).wrap(array),
+                "the cast is the point: a fixed buffer cannot be wrapped again");
+    }
+
+    @Test
+    void wrapsByteBuffersSharingTheirMemory() {
+        final ByteBuffer direct = ByteBuffer.allocateDirect(32);
+        final MutableMemoryBuffer buffer = MemoryBuffers.wrap(direct.position(4).limit(8).order(BIG_ENDIAN));
+        assertEquals(MemoryBinding.FIXED, buffer.binding());
+        assertEquals(32, buffer.capacity(), "position and limit ignored");
+        assertTrue(buffer.isDirect());
+        buffer.putLong(8, 0x0807060504030201L);
+        assertEquals(1, direct.clear().get(8), "little endian, byte order of the byte buffer ignored");
+        if (buffer.address() % Long.BYTES == 0) {
+            buffer.putLongRelease(16, 42);
+            assertEquals(42, buffer.getLongAcquire(16), "ordered access to direct memory, aligned");
+        }
+        final MutableMemoryBuffer directRange = MemoryBuffers.wrap(direct, 8, 16);
+        assertEquals(16, directRange.capacity());
+        assertEquals(8, directRange.wrapOffset());
+        assertEquals(buffer.address() + 8, directRange.address());
+        assertEquals(1, directRange.getByte(0));
+        assertThrows(IndexOutOfBoundsException.class, () -> MemoryBuffers.wrap(direct, 24, 9));
+
+        final ByteBuffer heap = ByteBuffer.allocate(16);
+        final MutableMemoryBuffer heapRange = MemoryBuffers.wrap(heap, 4, 8);
+        assertFalse(heapRange.isDirect());
+        heapRange.putShort(0, (short) 0x0201);
+        assertEquals(1, heap.get(4));
+        assertThrows(UnsupportedOperationException.class, () -> heapRange.getIntVolatile(4));
+
+        final MutableMemoryBuffer readOnly = MemoryBuffers.wrap(heap.asReadOnlyBuffer());
+        assertTrue(readOnly.isReadOnly());
+        assertEquals(1, readOnly.getByte(4));
+        assertThrows(ReadOnlyBufferException.class, () -> readOnly.putByte(0, (byte) 1));
+        final MutableMemoryBuffer readOnlyDirect = MemoryBuffers.wrap(direct.asReadOnlyBuffer(), 8, 8);
+        assertTrue(readOnlyDirect.isReadOnly());
+        assertEquals(1, readOnlyDirect.getByte(0));
+        assertThrows(ReadOnlyBufferException.class, () -> readOnlyDirect.putLongRelease(0, 1));
+        Reference.reachabilityFence(direct);
     }
 
     /** Powers of two, as for cache lines and pages, and other multiples of 8 */
@@ -377,7 +555,63 @@ class MemoryBufferImplTest {
         assertFalse(buffer.isReadOnly());
         assertEquals(0, buffer.wrapOffset());
         assertEquals(MemoryBuffers.NULL_ADDRESS, buffer.address());
+        assertNull(buffer.byteArray());
+        assertNull(buffer.longArray());
+        assertNull(buffer.byteBuffer());
         assertThrows(IndexOutOfBoundsException.class, () -> buffer.getByte(0));
+    }
+
+    @ParameterizedTest(name = "memory={0}")
+    @EnumSource(TestMemory.class)
+    void objectHoldingMemoryIsReturnedWithOffsetOfIndexZero(final TestMemory memory) {
+        final MutableMemoryBuffer buffer = memory.create(32);
+        buffer.putByte(3, (byte) 42);
+        final MemoryBuffer view = MemoryBuffers.readOnly(MemoryBuffers.slice(buffer, 1, 16));
+        for (final MemoryBuffer b : new MemoryBuffer[] {buffer, view}) {
+            final int nonNull = (b.byteArray() != null ? 1 : 0) + (b.longArray() != null ? 1 : 0) +
+                    (b.byteBuffer() != null ? 1 : 0);
+            assertEquals(memory == TestMemory.RAW_ADDRESS ? 0 : 1, nonNull, "at most one holds the memory");
+        }
+        final int index = 3 - 1;//index 3 of the buffer, index 2 of the view
+        if (view.byteArray() != null) {
+            assertEquals(42, view.byteArray()[view.wrapOffset() + index]);
+        } else if (view.longArray() != null) {
+            final int offset = view.wrapOffset() + index;
+            assertEquals(42, (byte) (view.longArray()[offset / Long.BYTES] >>> (8 * (offset % Long.BYTES))));
+        } else if (view.byteBuffer() != null) {
+            assertEquals(42, view.byteBuffer().get(view.wrapOffset() + index));
+        }
+        assertTrue(view.isReadOnly());
+        assertSame(buffer.byteArray(), view.byteArray(), "returned also if read-only");
+        assertSame(buffer.longArray(), view.longArray());
+        assertSame(buffer.byteBuffer(), view.byteBuffer());
+    }
+
+    @ParameterizedTest(name = "alignment={0}")
+    @ValueSource(ints = {8, 64, 4096})
+    void allocatedDirectBufferHasOffsetIntoItsByteBuffer(final int alignment) {
+        final MutableMemoryBuffer buffer = MemoryBuffers.allocateDirect(64, alignment);
+        buffer.putLong(8, 0x0102030405060708L);
+        final ByteBuffer memory = buffer.byteBuffer();
+        assertTrue(memory.isDirect());
+        assertEquals(0x08, memory.get(buffer.wrapOffset() + 8), "little endian");
+        final MemoryBufferFlyweight flyweight = MemoryBuffers.flyweight();
+        flyweight.wrap(buffer, 8, 8);
+        flyweight.wrap(memory, buffer.wrapOffset() + 8, 8);//re-wraps the byte buffer it holds already
+        assertEquals(buffer.address() + 8, flyweight.address());
+        assertEquals(0x0102030405060708L, flyweight.getLong(0));
+    }
+
+    @Test
+    void expandableBufferReturnsItsCurrentArray() {
+        final MutableMemoryBuffer buffer = MemoryBuffers.expandableHeap(16);
+        final long[] before = buffer.longArray();
+        buffer.putLong(1024, 1);
+        assertNotSame(before, buffer.longArray(), "replaced when growing");
+        assertEquals(1, buffer.longArray()[1024 / Long.BYTES]);
+        assertNull(MemoryBuffers.EMPTY.byteArray());
+        assertNull(MemoryBuffers.EMPTY.longArray());
+        assertNull(MemoryBuffers.EMPTY.byteBuffer());
     }
 
     @Test
@@ -492,26 +726,54 @@ class MemoryBufferImplTest {
                 write("putFloat", buffer -> buffer.putFloat(8, 1)),
                 write("putDouble", buffer -> buffer.putDouble(8, 1)),
                 write("putLong big endian", buffer -> buffer.putLong(8, 1, BIG_ENDIAN)),
+                write("putByteOpaque", buffer -> buffer.putByteOpaque(8, (byte) 1)),
+                write("putByteRelease", buffer -> buffer.putByteRelease(8, (byte) 1)),
                 write("putByteVolatile", buffer -> buffer.putByteVolatile(8, (byte) 1)),
+                write("putShortOpaque", buffer -> buffer.putShortOpaque(8, (short) 1)),
+                write("putShortRelease", buffer -> buffer.putShortRelease(8, (short) 1)),
                 write("putShortVolatile", buffer -> buffer.putShortVolatile(8, (short) 1)),
+                write("putCharOpaque", buffer -> buffer.putCharOpaque(8, 'a')),
+                write("putCharRelease", buffer -> buffer.putCharRelease(8, 'a')),
                 write("putCharVolatile", buffer -> buffer.putCharVolatile(8, 'a')),
                 write("putIntOpaque", buffer -> buffer.putIntOpaque(8, 1)),
                 write("putIntRelease", buffer -> buffer.putIntRelease(8, 1)),
                 write("putIntVolatile", buffer -> buffer.putIntVolatile(8, 1)),
                 write("compareAndSetInt", buffer -> buffer.compareAndSetInt(8, 0, 1)),
                 write("compareAndExchangeInt", buffer -> buffer.compareAndExchangeInt(8, 0, 1)),
+                write("compareAndExchangeIntAcquire", buffer -> buffer.compareAndExchangeIntAcquire(8, 0, 1)),
+                write("compareAndExchangeIntRelease", buffer -> buffer.compareAndExchangeIntRelease(8, 0, 1)),
                 write("getAndAddInt", buffer -> buffer.getAndAddInt(8, 1)),
                 write("getAndSetInt", buffer -> buffer.getAndSetInt(8, 1)),
+                write("getAndBitwiseOrInt", buffer -> buffer.getAndBitwiseOrInt(8, 1)),
+                write("getAndBitwiseOrIntAcquire", buffer -> buffer.getAndBitwiseOrIntAcquire(8, 1)),
+                write("getAndBitwiseOrIntRelease", buffer -> buffer.getAndBitwiseOrIntRelease(8, 1)),
+                write("getAndBitwiseAndInt", buffer -> buffer.getAndBitwiseAndInt(8, 1)),
+                write("getAndBitwiseAndIntAcquire", buffer -> buffer.getAndBitwiseAndIntAcquire(8, 1)),
+                write("getAndBitwiseAndIntRelease", buffer -> buffer.getAndBitwiseAndIntRelease(8, 1)),
+                write("getAndBitwiseXorInt", buffer -> buffer.getAndBitwiseXorInt(8, 1)),
+                write("getAndBitwiseXorIntAcquire", buffer -> buffer.getAndBitwiseXorIntAcquire(8, 1)),
+                write("getAndBitwiseXorIntRelease", buffer -> buffer.getAndBitwiseXorIntRelease(8, 1)),
                 write("putLongOpaque", buffer -> buffer.putLongOpaque(8, 1)),
                 write("putLongRelease", buffer -> buffer.putLongRelease(8, 1)),
                 write("putLongVolatile", buffer -> buffer.putLongVolatile(8, 1)),
                 write("compareAndSetLong", buffer -> buffer.compareAndSetLong(8, 0, 1)),
                 write("compareAndExchangeLong", buffer -> buffer.compareAndExchangeLong(8, 0, 1)),
+                write("compareAndExchangeLongAcquire", buffer -> buffer.compareAndExchangeLongAcquire(8, 0, 1)),
+                write("compareAndExchangeLongRelease", buffer -> buffer.compareAndExchangeLongRelease(8, 0, 1)),
                 write("getAndAddLong", buffer -> buffer.getAndAddLong(8, 1)),
                 write("getAndSetLong", buffer -> buffer.getAndSetLong(8, 1)),
+                write("getAndBitwiseOrLong", buffer -> buffer.getAndBitwiseOrLong(8, 1)),
+                write("getAndBitwiseOrLongAcquire", buffer -> buffer.getAndBitwiseOrLongAcquire(8, 1)),
+                write("getAndBitwiseOrLongRelease", buffer -> buffer.getAndBitwiseOrLongRelease(8, 1)),
+                write("getAndBitwiseAndLong", buffer -> buffer.getAndBitwiseAndLong(8, 1)),
+                write("getAndBitwiseAndLongAcquire", buffer -> buffer.getAndBitwiseAndLongAcquire(8, 1)),
+                write("getAndBitwiseAndLongRelease", buffer -> buffer.getAndBitwiseAndLongRelease(8, 1)),
+                write("getAndBitwiseXorLong", buffer -> buffer.getAndBitwiseXorLong(8, 1)),
+                write("getAndBitwiseXorLongAcquire", buffer -> buffer.getAndBitwiseXorLongAcquire(8, 1)),
+                write("getAndBitwiseXorLongRelease", buffer -> buffer.getAndBitwiseXorLongRelease(8, 1)),
                 write("putBytes byte[]", buffer -> buffer.putBytes(8, source)),
                 write("putBytes byte[] range", buffer -> buffer.putBytes(8, source, 0, 8)),
-                write("putBytes buffer", buffer -> buffer.putBytes(8, MemoryBuffers.allocate(8), 0, 8)),
+                write("putBytes buffer", buffer -> buffer.putBytes(8, MemoryBuffers.allocateHeap(8), 0, 8)),
                 write("putBytes ByteBuffer range", buffer -> buffer.putBytes(8, ByteBuffer.allocate(8), 0, 8)),
                 write("putBytes ByteBuffer", buffer -> buffer.putBytes(8, ByteBuffer.allocate(8), 8)),
                 write("setMemory", buffer -> buffer.setMemory(8, 8, (byte) 1)),
@@ -591,7 +853,7 @@ class MemoryBufferImplTest {
 
     @Test
     void rangesOfWritableMemoryTypedAsReadableBuffersAreWritable() {
-        final MemoryBuffer memory = MemoryBuffers.allocate(16);
+        final MemoryBuffer memory = MemoryBuffers.allocateHeap(16);
         final MemoryBufferFlyweight flyweight = MemoryBuffers.flyweight();
         flyweight.wrap(memory, 8, 8);
         assertFalse(flyweight.isReadOnly());
@@ -611,7 +873,7 @@ class MemoryBufferImplTest {
     @ParameterizedTest(name = "direct: {0}")
     @ValueSource(booleans = {false, true})
     void flyweightsCannotWrapBuffersOfOtherImplementations(final boolean direct) {
-        final MutableMemoryBuffer memory = direct ? MemoryBuffers.allocateDirect(16) : MemoryBuffers.allocate(16);
+        final MutableMemoryBuffer memory = direct ? MemoryBuffers.allocateDirect(16) : MemoryBuffers.allocateHeap(16);
         final MemoryBufferFlyweight flyweight = MemoryBuffers.flyweight();
         flyweight.wrap(new byte[8]);
         assertThrows(IllegalArgumentException.class, () -> flyweight.wrap(otherImplementation(memory)));
@@ -622,9 +884,9 @@ class MemoryBufferImplTest {
     @ParameterizedTest(name = "direct: {0}")
     @ValueSource(booleans = {false, true})
     void bytesAreCopiedFromBuffersOfOtherImplementations(final boolean direct) {
-        final MutableMemoryBuffer source = direct ? MemoryBuffers.allocateDirect(16) : MemoryBuffers.allocate(16);
+        final MutableMemoryBuffer source = direct ? MemoryBuffers.allocateDirect(16) : MemoryBuffers.allocateHeap(16);
         fill(source, 5);
-        final MutableMemoryBuffer target = MemoryBuffers.allocate(32);
+        final MutableMemoryBuffer target = MemoryBuffers.allocateHeap(32);
         target.putBytes(8, otherImplementation(source), 4, 8);
         final byte[] copied = new byte[8];
         target.getBytes(8, copied);
@@ -640,10 +902,12 @@ class MemoryBufferImplTest {
 
     private static Stream<Arguments> buffersThatAreNoFlyweights() {
         return Stream.of(
-                Arguments.of("allocate", MemoryBuffers.allocate(16)),
+                Arguments.of("allocateHeap", MemoryBuffers.allocateHeap(16)),
                 Arguments.of("allocateDirect", MemoryBuffers.allocateDirect(16)),
                 Arguments.of("wrap long[]", MemoryBuffers.wrap(new long[2])),
-                Arguments.of("expandable", MemoryBuffers.expandable(16)),
+                Arguments.of("wrap byte[]", MemoryBuffers.wrap(new byte[16])),
+                Arguments.of("wrap ByteBuffer", MemoryBuffers.wrap(ByteBuffer.allocateDirect(16))),
+                Arguments.of("expandableHeap", MemoryBuffers.expandableHeap(16)),
                 Arguments.of("expandableDirect", MemoryBuffers.expandableDirect(16)),
                 Arguments.of("EMPTY", MemoryBuffers.EMPTY)
         );
@@ -715,8 +979,8 @@ class MemoryBufferImplTest {
         final MemoryBufferFlyweight readOnly = MemoryBuffers.flyweight();
         readOnly.wrap(ByteBuffer.allocate(16).asReadOnlyBuffer());
         final MutableMemoryBuffer[] buffers = {
-                MemoryBuffers.allocate(16), MemoryBuffers.allocateDirect(16), TestMemory.BYTE_ARRAY_RANGE.create(16),
-                readOnly
+                MemoryBuffers.allocateHeap(16), MemoryBuffers.allocateDirect(16),
+                TestMemory.BYTE_ARRAY_RANGE.create(16), readOnly
         };
         for (final MutableMemoryBuffer buffer : buffers) {
             buffer.ensureCapacity(16);
@@ -731,7 +995,7 @@ class MemoryBufferImplTest {
 
     @Test
     void expandableBuffersGrowIntoMemoryLikeTheirOwnEvenFromCapacity0() {
-        final MutableMemoryBuffer heap = MemoryBuffers.expandable(0);
+        final MutableMemoryBuffer heap = MemoryBuffers.expandableHeap(0);
         final MutableMemoryBuffer direct = MemoryBuffers.expandableDirect(0);
         assertFalse(heap.isReadOnly());
         assertFalse(direct.isReadOnly());
@@ -865,7 +1129,7 @@ class MemoryBufferImplTest {
     void wrappingAndAccessingDoNotAllocate() {
         final com.sun.management.ThreadMXBean threads =
                 (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
-        final MutableMemoryBuffer heap = MemoryBuffers.allocate(CAPACITY);
+        final MutableMemoryBuffer heap = MemoryBuffers.allocateHeap(CAPACITY);
         final MutableMemoryBuffer direct = MemoryBuffers.allocateDirect(CAPACITY);
         final byte[] array = new byte[CAPACITY];
         final ByteBuffer byteBuffer = ByteBuffer.allocateDirect(CAPACITY);
@@ -910,7 +1174,7 @@ class MemoryBufferImplTest {
                 ByteBuffer.allocate(CAPACITY).asReadOnlyBuffer(), ByteBuffer.allocateDirect(CAPACITY).asReadOnlyBuffer()
         };
         final MemoryBufferFlyweight flyweight = MemoryBuffers.flyweight();
-        final MutableMemoryBuffer heap = MemoryBuffers.allocate(CAPACITY);
+        final MutableMemoryBuffer heap = MemoryBuffers.allocateHeap(CAPACITY);
         final long[] sum = {0};
         final Consumer<Integer> rounds = n -> {
             for (int i = 0; i < n; i++) {

@@ -30,15 +30,23 @@ import org.tools4j.mmap.core.buffer.MemoryBufferFlyweight;
 import org.tools4j.mmap.core.buffer.MemoryBuffers;
 import org.tools4j.mmap.core.buffer.MutableMemoryBuffer;
 import org.tools4j.mmap.core.internal.Closeables;
-import org.tools4j.mmap.mapping.api.ElasticMapping;
+import org.tools4j.mmap.mapping.api.DynamicMapping;
+import org.tools4j.mmap.mapping.api.DynamicMutableMapping;
+import org.tools4j.mmap.mapping.api.RegionMetrics;
 import org.tools4j.mmap.queue.api.Appender;
 import org.tools4j.mmap.queue.api.AppendingContext;
+import org.tools4j.mmap.queue.api.EntryHeader;
 import org.tools4j.mmap.queue.api.Index;
+import org.tools4j.mmap.queue.api.SyncState;
+import org.tools4j.mmap.queue.config.AppenderConfig;
+import org.tools4j.mmap.queue.config.ChecksumMode;
+import org.tools4j.mmap.queue.config.QueueLayoutConfig;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.TimeUnit;
 
 import static java.util.Objects.requireNonNull;
-import static org.tools4j.mmap.core.internal.PowersOfTwo.ceilingPowerOfTwo;
+import static org.tools4j.mmap.queue.config.QueueConfigurations.APPENDER_APPENDING_CAPACITY_DEFAULT_WITHOUT_OVERLAP;
 import static org.tools4j.mmap.queue.impl.Exceptions.headerMoveException;
 import static org.tools4j.mmap.queue.impl.Exceptions.payloadMoveException;
 import static org.tools4j.mmap.queue.impl.Exceptions.payloadPositionExceedsMaxException;
@@ -50,17 +58,27 @@ final class AppenderImpl implements Appender, Describable {
     private final String queueName;
     private final AppenderMappings mappings;
     private final int appenderId;
-    private final ElasticMapping header;
-    private final ElasticMapping payload;
+    private final DynamicMutableMapping header;
+    private final DynamicMutableMapping payload;
     private final AppendingContextImpl context;
+    private final int appendingCapacity;
+    private final int maxEntryLength;
+    private final boolean checksums;
     private final Runnable onClose;
+    private final DurabilityImpl durability;
     private final LifecycleListener lifecycleListener;
     private long endIndex;
+    /**
+     * The index of the last entry appended through this appender, which the end index may not be after: it stays at
+     * the entry if the header cannot be moved after it was committed
+     */
+    private long lastAppendedIndex;
     private long lastOwnHeader;
     private int lastOwnPayloadLength;
     private boolean closed;
 
-    public AppenderImpl(final String queueName, final AppenderMappings mappings, final Runnable onClose,
+    public AppenderImpl(final String queueName, final AppenderMappings mappings, final QueueLayoutConfig layout,
+                        final AppenderConfig config, final Runnable onClose, final DurabilityImpl durability,
                         final LifecycleListener lifecycleListener) {
         try {
             this.queueName = requireNonNull(queueName);
@@ -68,10 +86,15 @@ final class AppenderImpl implements Appender, Describable {
             this.appenderId = mappings.appenderId();
             this.header = requireNonNull(mappings.header());
             this.payload = requireNonNull(mappings.payload());
+            this.appendingCapacity = appendingCapacity(queueName, layout, config.appendingCapacity());
+            this.maxEntryLength = layout.maxEntryLength();
+            this.checksums = layout.checksumMode() == ChecksumMode.ON;
             this.context = new AppendingContextImpl(this);
             this.onClose = requireNonNull(onClose);
+            this.durability = requireNonNull(durability);
             this.lifecycleListener = requireNonNull(lifecycleListener);
             this.endIndex = Index.NULL;
+            this.lastAppendedIndex = Index.NULL;
             this.lastOwnHeader = NULL_HEADER;
             this.lastOwnPayloadLength = -1;
             initialMoveToEnd();
@@ -82,19 +105,32 @@ final class AppenderImpl implements Appender, Describable {
         lifecycleListener.onOpened(this);
     }
 
+    private static int appendingCapacity(final String queueName, final QueueLayoutConfig layout,
+                                         final int configured) {
+        if (configured == 0) {
+            return layout.payloadOverlapSize() > 0 ? layout.safeEntryLength()
+                    : APPENDER_APPENDING_CAPACITY_DEFAULT_WITHOUT_OVERLAP;
+        }
+        if (configured > layout.maxEntryLength()) {
+            throw new IllegalArgumentException("Appending capacity " + configured + " exceeds the max entry length " +
+                    layout.maxEntryLength() + " of queue '" + queueName + "'");
+        }
+        return configured;
+    }
+
     private void checkIndexNotExceedingMax(final long index) {
         if (index > Index.MAX) {
-            throw new IllegalStateException("Max index " + Index.MAX + " exceeded for queue " + queueName);
+            throw new IllegalStateException("Max index " + Index.MAX + " exceeded for queue '" + queueName + "'");
         }
     }
 
     /**
-     * Move to end while also finding the last of our own headers: binary search of the last entry, backward scan to
-     * our last own entry unless our ID has none, then forward scan to the end, which may have moved since the binary
-     * search if other appenders appended concurrently
+     * Move to end while also finding the last of our own headers: binary search of the last entry, probing only header
+     * regions that exist, backward scan to our last own entry unless our ID has none, then forward scan to the end,
+     * which may have moved since the binary search if other appenders appended concurrently
      */
     private void initialMoveToEnd() {
-        final ElasticMapping hdr = header;
+        final DynamicMapping hdr = header;
         //noinspection UnnecessaryLocalVariable
         final int ownAppenderId = appenderId;
         final long lastIndex = Headers.binarySearchLastIndex(hdr, Index.FIRST);
@@ -124,16 +160,16 @@ final class AppenderImpl implements Appender, Describable {
     }
 
     /**
-     * Returns the payload length including length prefix of an entry previously appended with this appender's ID, for
+     * Returns the payload length including header length of an entry previously appended with this appender's ID, for
      * instance by a previous owner of the ID, so that new payload is appended after it.
      */
     private int payloadLength(final long ownHeader) {
         final long payloadPosition = Headers.payloadPosition(ownHeader);
-        if (!payload.moveTo(payloadPosition)) {
+        if (!payload.moveTo(payloadPosition, DynamicMapping.STRETCH_LENGTH)) {
             throw payloadMoveException(this, payloadPosition);
         }
         //NOTE: plain read is safe, the length was written before the header, which we read with acquire semantics
-        return payload.buffer().getInt(0) + Integer.BYTES;
+        return payload.buffer().getInt(EntryHeaderFlyweight.OFFSET_LENGTH) + EntryHeader.HEADER_LENGTH;
     }
 
     @Override
@@ -179,28 +215,36 @@ final class AppenderImpl implements Appender, Describable {
     }
 
     @Override
+    public AppendingContext appending() {
+        return appending(appendingCapacity);
+    }
+
+    @Override
     public AppendingContext appending(final int capacity) {
         checkNotClosed();
         return context.init(capacity);
     }
 
-    private long appendEntry(final long payloadPosition, final int payloadLength) {
-        checkNotClosed();
-        final ElasticMapping hdr = header;
+    private long appendEntry(final long headerValue, final int length, final int dataChecksum) {
+        assert !isClosed() : "Appender is closed";//on commit, i.e. open context, which the appender aborts when closed
+        final DynamicMutableMapping hdr = header;
         final MutableMemoryBuffer buf = hdr.buffer();
-        final long headerValue = Headers.header(appenderId, payloadPosition);
+        final MutableMemoryBuffer pld = payload.buffer();
         long index = endIndex;
-        checkIndexNotExceedingMax(index);
+        assert index <= Index.MAX : "endIndex never exceeds max index, only the catch-up advances beyond it";
+        if (hdr.position() != Headers.headerPositionForIndex(index)) {
+            //a catch-up that threw left hdr at the index it probed last
+            moveToHeaderIndex(hdr, index);
+        }
+        putEntryHeader(pld, length, dataChecksum, index);
         while (!buf.compareAndSetLong(0, NULL_HEADER, headerValue)) {
-            do {
-                index++;
-                checkIndexNotExceedingMax(index);
-                if (!Headers.moveToHeaderIndex(hdr, index)) {
-                    throw headerMoveException(this, Headers.headerPositionForIndex(index));
-                }
-                //NOTE: only after a successful move, endIndex must always be where hdr is mapped
-                endIndex = index;
-            } while (buf.getLongAcquire(0) != NULL_HEADER);
+            //catch up with other appenders, by galloping search rather than a scan over all their entries
+            index = Headers.binarySearchLastIndexFromNonEmpty(hdr, index) + 1;
+            checkIndexNotExceedingMax(index);
+            moveToHeaderIndex(hdr, index);
+            //NOTE: only after a successful move, endIndex must always be where hdr is mapped
+            endIndex = index;
+            putEntryHeader(pld, length, dataChecksum, index);
         }
         final long nextIndex = index + 1;
         if (nextIndex <= Index.MAX && tryMoveToHeaderIndexAfterCommit(hdr, nextIndex)) {
@@ -210,21 +254,86 @@ final class AppenderImpl implements Appender, Describable {
         //retry loop will find the slot taken and correctly advance from there, without losing this append's result
         //or skipping an index if the pre-position move fails
 
+        lastAppendedIndex = index;
         lastOwnHeader = headerValue;
-        lastOwnPayloadLength = payloadLength;
+        lastOwnPayloadLength = length + EntryHeader.HEADER_LENGTH;
         return index;
+    }
+
+    /**
+     * Writes the entry header with the checksum for the index to claim, or zero without checksums: the entry is
+     * published by the CAS claiming the index, so the header can be rewritten for every index tried, and the plain
+     * writes are visible to readers acquiring the header word. The 8 header bytes hold the index while it is
+     * checksummed.
+     */
+    private void putEntryHeader(final MutableMemoryBuffer payload, final int length, final int dataChecksum,
+                                final long index) {
+        final int checksum = checksums ? EntryHeaderFlyweight.checksum(dataChecksum, index, payload,
+                EntryHeaderFlyweight.OFFSET_LENGTH) : 0;
+        payload.putInt(EntryHeaderFlyweight.OFFSET_LENGTH, length);
+        payload.putInt(EntryHeaderFlyweight.OFFSET_CHECKSUM, checksum);
+    }
+
+    private void moveToHeaderIndex(final DynamicMapping hdr, final long index) {
+        if (!Headers.moveToHeaderIndex(hdr, index)) {
+            throw headerMoveException(this, Headers.headerPositionForIndex(index));
+        }
     }
 
     /**
      * Pre-positions the header after the entry has been committed, which must not throw: a failed move leaves the
      * header where it is, and the next append repeats the move and gets the error.
      */
-    private static boolean tryMoveToHeaderIndexAfterCommit(final ElasticMapping hdr, final long index) {
+    private static boolean tryMoveToHeaderIndexAfterCommit(final DynamicMapping hdr, final long index) {
         try {
             return Headers.moveToHeaderIndex(hdr, index);
         } catch (final RuntimeException e) {
             return false;
         }
+    }
+
+    @Override
+    public long lastAppendedIndex() {
+        checkNotClosed();
+        return lastAppendedIndex;
+    }
+
+    @Override
+    public long requestSync() {
+        checkNotClosed();
+        return durability.requestSync(lastKnownIndex());
+    }
+
+    @Override
+    public long sync(final long maxWait, final TimeUnit unit) {
+        checkNotClosed();
+        return durability.sync(lastKnownIndex(), maxWait, unit);
+    }
+
+    @Override
+    public boolean isSynced() {
+        checkNotClosed();
+        return durability.durableIndex() >= lastAppendedIndex;
+    }
+
+    @Override
+    public long durableIndex() {
+        checkNotClosed();
+        return durability.durableIndex();
+    }
+
+    @Override
+    public SyncState syncState() {
+        checkNotClosed();
+        return durability.syncState();
+    }
+
+    /**
+     * Returns the index of the last entry known to this appender: the last entry appended through it, or the entry
+     * before its end index if later, as it caught up with other appenders
+     */
+    private long lastKnownIndex() {
+        return Math.max(lastAppendedIndex, endIndex - 1);
     }
 
     private void checkNotClosed() {
@@ -241,37 +350,30 @@ final class AppenderImpl implements Appender, Describable {
     @Override
     public void close() {
         if (!isClosed()) {
+            final long lastIndex = lastKnownIndex();
             closed = true;
+            context.abort();
             endIndex = Index.NULL;
+            lastAppendedIndex = Index.NULL;
             lastOwnHeader = NULL_HEADER;
             lastOwnPayloadLength = -1;
             mappings.close();
             onClose.run();
             lifecycleListener.onClosed(this);
+            //NOTE: also the entries of other appenders before it, a round syncing up to the last entry anyway
+            durability.requestSyncOnAppenderClose(lastIndex);
         }
     }
 
     private static final class AppendingContextImpl implements AppendingContext {
-        static final int MIN_COPY_BUFFER_CAPACITY = 4096;
         final AppenderImpl appender;
-        final ElasticMapping payload;
-        final int maxEntrySize;
+        final DynamicMutableMapping payload;
         final MemoryBufferFlyweight buffer = MemoryBuffers.flyweight();
         int maxLength = -1;
-        /** Lazily allocated to copy encoded data to the next region if the previous region is not kept mapped */
-        MutableMemoryBuffer copyBuffer;
 
         AppendingContextImpl(final AppenderImpl appender) {
             this.appender = requireNonNull(appender);
             this.payload = requireNonNull(appender.payload);
-            this.maxEntrySize = payload.regionSize() - Integer.BYTES;
-        }
-
-        private void validateCapacity(final int capacity) {
-            if (capacity > maxEntrySize) {
-                throw new IllegalArgumentException("Capacity " + capacity + " exceeds maximum allowed entry size " +
-                        maxEntrySize);
-            }
         }
 
         AppendingContext init(final int capacity) {
@@ -279,77 +381,39 @@ final class AppenderImpl implements Appender, Describable {
                 abort();
                 throw new IllegalStateException("Appending context has not been closed");
             }
-            validateCapacity(capacity);
+            if (capacity > appender.maxEntryLength) {
+                throw new IllegalArgumentException("Capacity " + capacity + " exceeds max entry length " +
+                        appender.maxEntryLength);
+            }
             this.maxLength = initPayloadBuffer(appender.lastOwnHeader, appender.lastOwnPayloadLength, Math.max(0, capacity));
             return this;
         }
 
         private int initPayloadBuffer(final long lastOwnHeader, final int lastOwnPayloadLen, final int capacity) {
-            assert capacity >= 0 && capacity <= maxEntrySize;
-            final ElasticMapping pld = payload;
-            final int minRequired = capacity + Integer.BYTES;
-            final long payloadPosition = lastOwnHeader == NULL_HEADER ? 0L :
+            assert capacity >= 0 && capacity <= appender.maxEntryLength;
+            final DynamicMutableMapping pld = payload;
+            final long nextPosition = lastOwnHeader == NULL_HEADER ? 0L :
                     Headers.nextPayloadPosition(Headers.payloadPosition(lastOwnHeader), lastOwnPayloadLen);
-            if (!pld.moveTo(payloadPosition)) {
-                throw payloadMoveException(appender, payloadPosition);
-            }
-            if (pld.bytesAvailable() < minRequired) {
-                moveToNextPayloadRegion(pld);
-            }
-            if (pld.position() > MAX_PAYLOAD_POSITION) {
+            final long payloadPosition = entryPosition(pld.regionMetrics(), nextPosition, capacity);
+            if (payloadPosition > MAX_PAYLOAD_POSITION) {
                 throw payloadPositionExceedsMaxException(appender, payloadPosition);
             }
-            buffer.wrap(pld.buffer(), Integer.BYTES, capacity);
+            if (!pld.moveTo(payloadPosition, DynamicMapping.STRETCH_LENGTH)) {
+                throw payloadMoveException(appender, payloadPosition);
+            }
+            buffer.wrap(pld.buffer(), EntryHeaderFlyweight.OFFSET_PAYLOAD, capacity);
             return capacity;
         }
 
-        private void moveToNextPayloadRegion(final ElasticMapping payload) {
-            if (!payload.moveToNextRegion()) {
-                final long regionStartPosition = payload.regionStartPosition() + payload.regionSize();
-                throw payloadMoveException(appender, regionStartPosition);
+        /**
+         * Returns the next payload position if the entry fits there, which an entry up to the safe entry length always
+         * does, and otherwise the start of the next payload region
+         */
+        private static long entryPosition(final RegionMetrics metrics, final long nextPosition, final int capacity) {
+            if (EntryHeader.HEADER_LENGTH + capacity <= metrics.maxLengthAtPosition(nextPosition)) {
+                return nextPosition;
             }
-        }
-
-        @Override
-        public void ensureCapacity(final int capacity) {
-            final int max = maxLength;
-            if (max < 0) {
-                throw new IllegalStateException("Appending context is closed");
-            }
-            if (capacity <= max) {
-                return;
-            }
-            validateCapacity(capacity);
-            final int minRequired = capacity + Integer.BYTES;
-            final ElasticMapping pld = payload;
-            if (pld.bytesAvailable() < minRequired) {
-                if (max == 0) {
-                    //nothing to copy
-                    moveToNextPayloadRegion(pld);
-                } else if (appender.mappings.keepsPreviousPayloadRegionMapped()) {
-                    moveToNextPayloadRegion(pld);
-                    //NOTE: copy data from buffer to the mapping buffer
-                    //      --> the buffer is still wrapped at old region address
-                    //      --> old region address is still mapped because the region cache defers unmapping
-                    buffer.getBytes(0, pld.buffer(), Integer.BYTES, max);
-                } else {
-                    final MutableMemoryBuffer copy = copyBuffer(max);
-                    buffer.getBytes(0, copy, 0, max);
-                    moveToNextPayloadRegion(pld);
-                    copy.getBytes(0, pld.buffer(), Integer.BYTES, max);
-                }
-            }
-            buffer.wrap(pld.buffer(), Integer.BYTES, capacity);
-            maxLength = capacity;
-        }
-
-        private MutableMemoryBuffer copyBuffer(final int length) {
-            final MutableMemoryBuffer copy = copyBuffer;
-            if (copy != null && copy.capacity() >= length) {
-                return copy;
-            }
-            final int capacity = ceilingPowerOfTwo(Math.max(MIN_COPY_BUFFER_CAPACITY, length));
-            return copyBuffer = MemoryBuffers.allocateDirect(capacity);
+            return metrics.regionPosition(nextPosition) + metrics.regionSize();
         }
 
         @Override
@@ -359,28 +423,31 @@ final class AppenderImpl implements Appender, Describable {
 
         @Override
         public void abort() {
-            this.maxLength = -1;
+            maxLength = -1;
+            buffer.unwrap();
         }
 
         @Override
         public long commit(final int length) {
-            final int max = maxLength;
-            maxLength = -1;
-            buffer.unwrap();
-            validateLength(length, max);
-            final ElasticMapping pld = payload;
-            pld.buffer().putInt(0, length);
-            return appender.appendEntry(pld.position(), length + Integer.BYTES);
+            validateLength(length, maxLength);
+            abort();
+            final AppenderImpl appender = this.appender;
+            final DynamicMutableMapping pld = payload;
+            final MutableMemoryBuffer buffer = pld.buffer();
+            final long headerValue = Headers.header(appender.appenderId, pld.position());
+            final int dataChecksum = appender.checksums ? EntryHeaderFlyweight.dataChecksum(buffer, length) : 0;
+            return appender.appendEntry(headerValue, length, dataChecksum);
         }
 
-        static void validateLength(final int length, final int maxLength) {
+        private static void validateLength(final int length, final int maxLength) {
+            if (maxLength < 0) {
+                throw new IllegalStateException("Appending context is closed");
+            }
             if (length < 0) {
                 throw new IllegalArgumentException("Length cannot be negative: " + length);
-            } else if (length > maxLength) {
-                if (maxLength >= 0) {
-                    throw new IllegalArgumentException("Length " + length + " exceeds max length " + maxLength);
-                }
-                throw new IllegalStateException("Appending context is closed");
+            }
+            if (length > maxLength) {
+                throw new IllegalArgumentException("Length " + length + " exceeds max length " + maxLength);
             }
         }
 

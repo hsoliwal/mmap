@@ -31,18 +31,34 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.tools4j.mmap.core.base.LifecycleListener;
+import org.tools4j.mmap.core.buffer.MemoryBuffer;
 import org.tools4j.mmap.core.buffer.MemoryBufferFlyweight;
 import org.tools4j.mmap.core.buffer.MemoryBuffers;
+import org.tools4j.mmap.mapping.api.DynamicMapping;
+import org.tools4j.mmap.mapping.api.DynamicMutableMapping;
+import org.tools4j.mmap.mapping.api.Mappings;
 import org.tools4j.mmap.mapping.api.OpenMode;
 import org.tools4j.mmap.queue.api.Appender;
 import org.tools4j.mmap.queue.api.AppendingContext;
+import org.tools4j.mmap.queue.api.Entry;
+import org.tools4j.mmap.queue.api.EntryHeader;
+import org.tools4j.mmap.queue.api.Index;
+import org.tools4j.mmap.queue.api.EntryReader;
+import org.tools4j.mmap.queue.api.IterableContext;
 import org.tools4j.mmap.queue.api.Move;
 import org.tools4j.mmap.queue.api.Poller;
 import org.tools4j.mmap.queue.api.Queue;
+import org.tools4j.mmap.queue.api.ReadingContext;
+import org.tools4j.mmap.queue.config.AppenderConfig;
+import org.tools4j.mmap.queue.config.ChecksumMode;
 import org.tools4j.mmap.queue.config.MappingStrategy;
 import org.tools4j.mmap.queue.config.QueueConfig;
+import org.tools4j.mmap.queue.config.QueueConfigurations;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -59,24 +75,56 @@ import java.util.stream.IntStream;
 import static java.util.Objects.requireNonNull;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 import static org.tools4j.mmap.mapping.impl.Constants.REGION_SIZE_GRANULARITY;
 
 /**
  * Unit test for {@link Appender} and {@link AppenderImpl}.
  */
+@SuppressWarnings("SameParameterValue")
 class AppenderTest {
 
     private static final long MAX_WAIT_MILLIS = 10_000;
     private static final int REGION_SIZE = (int) REGION_SIZE_GRANULARITY;
-    private static final int MAX_ENTRY_LENGTH = REGION_SIZE - Integer.BYTES;
+    /** Payload overlap size of the small config, as large as its region size */
+    private static final int PAYLOAD_OVERLAP_SIZE = REGION_SIZE;
+    private static final int SAFE_ENTRY_LENGTH = PAYLOAD_OVERLAP_SIZE + Long.BYTES - EntryHeader.HEADER_LENGTH;
+    private static final int MAX_ENTRY_LENGTH = REGION_SIZE + PAYLOAD_OVERLAP_SIZE - EntryHeader.HEADER_LENGTH;
     /** Entries of a queue spanning three header regions */
     private static final int LONG_QUEUE_ENTRIES = 3 * REGION_SIZE / Headers.HEADER_LENGTH + 7;
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void lastAppendedIndexIsTheLastEntryAppendedThroughTheAppender() {
+        final byte[] entry = new byte[8];
+        try (final Queue queue = Queue.open(tempDir.resolve("queue").toFile());
+             final Appender other = queue.createAppender()) {
+            final Appender appender = queue.createAppender();
+            assertEquals(Index.NULL, appender.lastAppendedIndex(), "nothing appended");
+            assertEquals(0, appender.append(entry));
+            assertEquals(1, other.append(entry));
+            assertEquals(0, appender.lastAppendedIndex(), "not the entries of other appenders");
+            assertEquals(2, appender.append(entry));
+            assertEquals(2, appender.lastAppendedIndex());
+            appender.close();
+            assertThrows(IllegalStateException.class, appender::lastAppendedIndex);
+            try (final Appender reusing = queue.createAppender()) {
+                assertEquals(Index.NULL, reusing.lastAppendedIndex(), "not the entries of the ID's previous owner");
+                assertEquals(3, reusing.append(entry));
+                assertEquals(3, reusing.lastAppendedIndex());
+            }
+        }
+    }
 
     @Test
     void appenderReusingIdAppendsAfterEntriesOfPreviousOwner() {
@@ -96,6 +144,78 @@ class AppenderTest {
                 append(appender, "fourth");
             }
             assertEquals(List.of("first", "second entry", "third", "fourth"), pollAll(queue.createPoller()));
+        }
+    }
+
+    @Test
+    void appendedEntriesHaveChecksumsMatchingForAllReaders() {
+        final List<String> entries = List.of("", "a", "checksum", "", "an entry of 8 bytes plus a few more");
+        try (final Queue queue = Queue.open(tempDir.resolve("queue").toFile(), OpenMode.CREATE,
+                QueueConfig.configure().checksumMode(ChecksumMode.ON))) {
+            try (final Appender appender = queue.createAppender()) {
+                entries.forEach(entry -> append(appender, entry));
+            }
+            final List<Integer> polled = new ArrayList<>();
+            try (final Poller poller = queue.createPoller()) {
+                while (poller.poll((header, buffer, offset, length) -> {
+                    assertEquals(header.storedChecksum(), header.computeChecksum(), "index " + header.index());
+                    polled.add(header.storedChecksum());
+                    return Move.NEXT;
+                }) == Poller.ENTRY_POLLED) {
+                    //poll all
+                }
+            }
+            assertEquals(entries.size(), polled.size());
+            //never zero, and each empty entry has its own checksum, as it starts from a value derived from its header
+            assertFalse(polled.contains(0), () -> "checksums: " + polled);
+            assertNotEquals(polled.get(0), polled.get(3), () -> "checksums: " + polled);
+
+            final List<Integer> iterated = new ArrayList<>();
+            try (final IterableContext context = queue.createEntryIterator().readingFromFirst()) {
+                for (final Entry entry : context) {
+                    assertEquals(entry.storedChecksum(), entry.computeChecksum(), "index " + entry.index());
+                    iterated.add(entry.storedChecksum());
+                }
+            }
+            assertEquals(polled, iterated);
+
+            final EntryReader reader = queue.createEntryReader();
+            for (int index = 0; index < entries.size(); index++) {
+                try (final ReadingContext entry = reader.reading(index)) {
+                    assertEquals(polled.get(index), entry.storedChecksum(), "index " + index);
+                    assertEquals(polled.get(index), entry.computeChecksum(), "index " + index);
+                }
+            }
+        }
+    }
+
+    @Test
+    void appendedEntriesHaveNoChecksumsWithChecksumsOff() {
+        try (final Queue queue = Queue.open(tempDir.resolve("queue").toFile(), OpenMode.CREATE,
+                QueueConfig.configure().checksumMode(ChecksumMode.OFF))) {
+            try (final Appender appender = queue.createAppender()) {
+                append(appender, "");
+                append(appender, "no checksum");
+            }
+            final List<Integer> checksums = new ArrayList<>();
+            try (final Poller poller = queue.createPoller()) {
+                while (poller.poll((header, buffer, offset, length) -> {
+                    checksums.add(header.storedChecksum());
+                    checksums.add(header.computeChecksum());
+                    //the stored checksum is zero, not only reported as zero
+                    checksums.add(buffer.getInt(offset - Integer.BYTES));
+                    return Move.NEXT;
+                }) == Poller.ENTRY_POLLED) {
+                    //poll all
+                }
+            }
+            assertEquals(List.of(0, 0, 0, 0, 0, 0), checksums);
+            try (final IterableContext context = queue.createEntryIterator().readingFromFirst()) {
+                for (final Entry entry : context) {
+                    assertEquals(0, entry.storedChecksum(), "index " + entry.index());
+                    assertEquals(0, entry.computeChecksum(), "index " + entry.index());
+                }
+            }
         }
     }
 
@@ -221,20 +341,22 @@ class AppenderTest {
             append(d, "d2");
             assertEquals(List.of("a1", "b1", "c1", "d1", "a2", "c2", "d2"), pollAll(queue.createPoller()));
         }
-        final String[] payloadFiles = dir.list((d, name) -> name.contains("_dat_"));
+        final String[] payloadFiles = dir.list((d, name) -> name.contains("_data_") &&
+                name.endsWith(QueueFiles.FILE_ENDING));
         assertEquals(3, payloadFiles == null ? 0 : payloadFiles.length, () -> "payload files: " +
                 Arrays.toString(payloadFiles));
     }
 
     @ParameterizedTest(name = "lastEntryLength={0}")
     @MethodSource("regionBoundaryLengths")
-    void resumingAppenderMovesToNextRegionIfLastEntryFillsRegion(final int lastEntryLength) {
-        assertResumeAfterEntryOfLength(smallConfig(false), lastEntryLength);
+    void resumingAppenderAppendsAfterLastEntryAtRegionEnd(final int lastEntryLength) {
+        assertResumeAfterEntryOfLength(longQueueConfig(false), lastEntryLength);
     }
 
     static IntStream regionBoundaryLengths() {
-        //leaving 8 bytes (too few for the next entry), 4 bytes (padded to full region) and none (max entry length)
-        return IntStream.of(REGION_SIZE - 12, REGION_SIZE - 8, MAX_ENTRY_LENGTH);
+        //leaving 8 bytes (the next entry crosses the region end), 4 bytes (padded to the region end), none, and the
+        //safe and max entry lengths (ending in the next region)
+        return IntStream.of(REGION_SIZE - 12, REGION_SIZE - 8, REGION_SIZE - 4, SAFE_ENTRY_LENGTH, MAX_ENTRY_LENGTH);
     }
 
     @ParameterizedTest(name = "lastEntryLength={0}")
@@ -246,10 +368,10 @@ class AppenderTest {
     @Test
     void resumingAppenderAppendsAfterLastEntryInRolledPayloadFile() {
         final File dir = tempDir.resolve("queue").toFile();
-        //one entry per region, two regions per payload file
+        final QueueConfig config = smallConfig(true);
         final int length = REGION_SIZE / 2;
         final List<String> expected = new ArrayList<>();
-        try (final Queue queue = Queue.open(dir, OpenMode.CREATE, smallConfig(true))) {
+        try (final Queue queue = Queue.open(dir, OpenMode.CREATE, config)) {
             try (final Appender appender = queue.createAppender()) {
                 for (int i = 0; i < 5; i++) {
                     expected.add(append(appender, filler(length, i)));
@@ -261,10 +383,9 @@ class AppenderTest {
             }
             assertEquals(expected, pollAll(queue.createPoller()));
         }
-        //the previous owner's last entry is in region 4, that is, in the third rolled payload file
-        final File thirdPayloadFile = new File(dir, dir.getName() + "_dat_0_2.mmq");
-        assertTrue(thirdPayloadFile.isFile(), () -> "missing " + thirdPayloadFile + " in " +
-                Arrays.toString(dir.list()));
+        final long previousOwnersLastPosition = payloadPositions(dir, config, 5).get(4);
+        assertTrue(previousOwnersLastPosition >= config.maxPayloadFileSize(),
+                () -> "previous owner's last entry at " + previousOwnersLastPosition + " is in the first payload file");
     }
 
     @Test
@@ -325,74 +446,169 @@ class AppenderTest {
         }
     }
 
-    @ParameterizedTest(name = "asyncMapping={0}")
-    @ValueSource(booleans = {false, true})
-    void ensureCapacityBeyondRegionEndMovesEncodedDataToNextRegion(final boolean asyncMapping) {
-        final File dir = tempDir.resolve("queue").toFile();
-        try (final Queue queue = Queue.open(dir, OpenMode.CREATE, payloadRegionCacheConfig(asyncMapping, 4, true))) {
-            final List<String> expected = new ArrayList<>();
-            try (final Appender appender = queue.createAppender()) {
-                expected.add(append(appender, fillerLeavingBytesInRegion(128)));
-                final String head = filler(100, 1);
-                final String tail = filler(400, 2);
-                try (final AppendingContext context = appender.appending(head.length())) {
-                    context.buffer().putTextLatin1(0, head);
-                    context.ensureCapacity(head.length() + tail.length());
-                    context.buffer().putTextLatin1(head.length(), tail);
-                    context.commit(head.length() + tail.length());
-                }
-                expected.add(head + tail);
-                expected.add(append(appender, "last"));
-            }
-            assertEquals(expected, pollAll(queue.createPoller()));
-        }
-    }
-
-    @Test
-    void ensureCapacityWithinRegionKeepsEncodedDataWithoutRegionCache() {
-        final File dir = tempDir.resolve("queue").toFile();
-        try (final Queue queue = Queue.open(dir, OpenMode.CREATE, payloadRegionCacheConfig(false, 1, false))) {
-            try (final Appender appender = queue.createAppender()) {
-                try (final AppendingContext context = appender.appending(4)) {
-                    context.buffer().putTextLatin1(0, "head");
-                    context.ensureCapacity(2);
-                    context.ensureCapacity(8);
-                    context.buffer().putTextLatin1(4, "tail");
-                    context.commit(8);
-                }
-            }
-            assertEquals(List.of("headtail"), pollAll(queue.createPoller()));
-        }
-    }
-
     @ParameterizedTest(name = "asyncMapping={0}, cacheSize={1}, deferUnmapping={2}")
     @CsvSource({
             "false, 1, true",   //no region cache
             "false, 4, false",  //previous region unmapped when moving to the next one
+            "false, 4, true",
             "true, 2, true",    //previous region evicted by map-ahead regions
-            "true, 4, false"    //previous region unmapped when moving to the next one
+            "true, 4, false",
+            "true, 4, true"
     })
-    void ensureCapacityBeyondRegionEndCopiesEncodedDataIfPreviousRegionIsNotKeptMapped(final boolean asyncMapping,
-                                                                                      final int cacheSize,
-                                                                                      final boolean deferUnmapping) {
+    void entriesBeyondSafeLengthStartAtNextRegionOnlyIfNotFitting(final boolean asyncMapping,
+                                                                  final int cacheSize,
+                                                                  final boolean deferUnmapping) {
         final File dir = tempDir.resolve("queue").toFile();
         final QueueConfig config = payloadRegionCacheConfig(asyncMapping, cacheSize, deferUnmapping);
-        assertFalse(keepsPreviousPayloadRegionMapped(config));
+        final List<String> expected = new ArrayList<>();
         try (final Queue queue = Queue.open(dir, OpenMode.CREATE, config)) {
-            final List<String> expected = new ArrayList<>();
             try (final Appender appender = queue.createAppender()) {
-                expected.add(append(appender, fillerLeavingBytesInRegion(128)));
-                expected.add(appendGrowingAcrossRegion(appender, filler(100, 1), filler(400, 2)));
-                //larger encoded data on the second crossing re-allocates the copy buffer if it exceeds its capacity
-                final String head = filler(MAX_ENTRY_LENGTH / 2, 3);
-                expected.add(append(appender, fillerLeavingBytesInRegion(head.length() + 64)));
-                expected.add(appendGrowingAcrossRegion(appender, head, filler(MAX_ENTRY_LENGTH / 4, 4)));
-                //nothing encoded yet: no data to copy
-                expected.add(append(appender, fillerLeavingBytesInRegion(128)));
-                expected.add(appendGrowingAcrossRegion(appender, "", filler(400, 5)));
+                expected.add(append(appender, fillerLeaving128BytesInRegion()));
+                //safe length crossing the region end, at R - 128
+                try (final AppendingContext context = appender.appending()) {
+                    assertEquals(SAFE_ENTRY_LENGTH, context.buffer().capacity());
+                    final String entry = filler(SAFE_ENTRY_LENGTH, 1);
+                    context.buffer().putTextLatin1(0, entry);
+                    context.commit(entry.length());
+                    expected.add(entry);
+                }
+                //at 2R - 120, 120 bytes before the end of the next region's overlap, fitting
+                expected.add(append(appender, filler(REGION_SIZE + 100, 2)));
+                //at 3R - 8, not fitting, starting at 3R
+                expected.add(append(appender, filler(REGION_SIZE + 100, 3)));
+                //at 4R + 112, not fitting, starting at 5R
+                expected.add(append(appender, filler(MAX_ENTRY_LENGTH, 4)));
                 expected.add(append(appender, "last"));
+                assertThrows(IllegalArgumentException.class, () -> appender.append(new byte[MAX_ENTRY_LENGTH + 1]));
             }
             assertEquals(expected, pollAll(queue.createPoller()));
+        }
+        assertEquals(List.of(0L, REGION_SIZE - 128L, 2L * REGION_SIZE - 120, 3L * REGION_SIZE, 5L * REGION_SIZE,
+                7L * REGION_SIZE), payloadPositions(dir, config, expected.size()));
+    }
+
+    /** The payload positions of the entries from the header file */
+    private static List<Long> payloadPositions(final File dir, final QueueConfig config, final int entries) {
+        final List<Long> positions = new ArrayList<>();
+        try (final DynamicMapping header = Mappings.dynamicMapping(new QueueFiles(dir).headerFile(),
+                OpenMode.READ_ONLY, QueueMappingConfigs.headerMappingConfig(config, config.pollerConfig()))) {
+            for (int index = 0; index < entries; index++) {
+                positions.add(Headers.payloadPosition(Headers.moveAndGetHeader(header, index)));
+            }
+        }
+        return positions;
+    }
+
+    static IntStream payloadOverlapSizes() {
+        return IntStream.of(4096, 4 * REGION_SIZE);
+    }
+
+    @ParameterizedTest(name = "payloadOverlapSize={0}")
+    @MethodSource("payloadOverlapSizes")
+    void entriesOfSafeLengthCrossRegionAndRolledFileEnds(final int payloadOverlapSize) {
+        final File dir = tempDir.resolve("queue").toFile();
+        final int regionSize = 4 * REGION_SIZE;
+        final long maxFileSize = 2L * regionSize;
+        final QueueConfig config = QueueConfig.configure(smallConfig(true))
+                .payloadRegionSize(regionSize)
+                .payloadOverlapSize(payloadOverlapSize)
+                .maxPayloadFileSize(maxFileSize)
+                .toImmutableQueueConfig();
+        final int safeEntryLength = payloadOverlapSize + Long.BYTES - EntryHeader.HEADER_LENGTH;
+        //spanning three payload files
+        final int entries = (int) (2 * maxFileSize / safeEntryLength) + 2;
+        try (final Queue queue = Queue.open(dir, OpenMode.CREATE, config)) {
+            assertEquals(safeEntryLength, queue.layout().safeEntryLength());
+            final List<String> expected = new ArrayList<>();
+            try (final Appender appender = queue.createAppender()) {
+                for (int i = 0; i < entries; i++) {
+                    expected.add(append(appender, filler(safeEntryLength, i)));
+                }
+            }
+            assertEquals(expected, pollAll(queue.createPoller()));
+            final EntryReader reader = queue.createEntryReader();
+            for (int index = 0; index < entries; index++) {
+                try (final ReadingContext entry = reader.reading(index)) {
+                    assertEquals(expected.get(index), text(entry.buffer()), "entry reader, index " + index);
+                }
+            }
+            final List<String> iterated = new ArrayList<>();
+            try (final IterableContext context = queue.createEntryIterator().readingFromFirst()) {
+                for (final Entry entry : context) {
+                    iterated.add(text(entry.buffer()));
+                }
+            }
+            assertEquals(expected, iterated, "entry iterator");
+        }
+        //the first two files are full, with the overlap tail of their last region
+        for (int fileIndex = 0; fileIndex < 2; fileIndex++) {
+            final File payloadFile = new File(dir, "queue_data_0_" + fileIndex + ".mmq");
+            assertEquals(maxFileSize + payloadOverlapSize, payloadFile.length(), payloadFile.getName());
+        }
+        //no entry started at a region start, none was skipped
+        final List<Long> positions = payloadPositions(dir, config, entries);
+        for (int index = 1; index < entries; index++) {
+            assertEquals(Headers.nextPayloadPosition(positions.get(index - 1), EntryHeader.HEADER_LENGTH + safeEntryLength),
+                    positions.get(index), "index " + index);
+        }
+    }
+
+    @Test
+    void entriesWithoutPayloadOverlapStartAtNextRegionIfNotFitting() {
+        final File dir = tempDir.resolve("queue").toFile();
+        final QueueConfig config = QueueConfig.configure(smallConfig(true))
+                .payloadOverlapSize(0)
+                .toImmutableQueueConfig();
+        final int entryLength = 1000;
+        final int entries = 3 * REGION_SIZE / entryLength;
+        final List<String> expected = new ArrayList<>();
+        try (final Queue queue = Queue.open(dir, OpenMode.CREATE, config)) {
+            assertEquals(0, queue.layout().safeEntryLength());
+            assertEquals(REGION_SIZE - EntryHeader.HEADER_LENGTH, queue.layout().maxEntryLength());
+            try (final Appender appender = queue.createAppender()) {
+                for (int i = 0; i < entries; i++) {
+                    try (final AppendingContext context = appender.appending()) {
+                        assertEquals(QueueConfigurations.APPENDER_APPENDING_CAPACITY_DEFAULT_WITHOUT_OVERLAP,
+                                context.buffer().capacity());
+                        final String entry = filler(entryLength, i);
+                        context.buffer().putTextLatin1(0, entry);
+                        context.commit(entry.length());
+                        expected.add(entry);
+                    }
+                }
+                expected.add(append(appender, filler(REGION_SIZE - EntryHeader.HEADER_LENGTH, entries)));
+                assertThrows(IllegalArgumentException.class, () -> appender.append(new byte[REGION_SIZE]));
+            }
+            assertEquals(expected, pollAll(queue.createPoller()));
+        }
+        //every entry lies within one region, the capacity of appending() fitting at its position
+        final List<Long> positions = payloadPositions(dir, config, expected.size());
+        for (int index = 0; index < expected.size(); index++) {
+            final long offset = positions.get(index) % REGION_SIZE;
+            final int length = Math.max(QueueConfigurations.APPENDER_APPENDING_CAPACITY_DEFAULT_WITHOUT_OVERLAP,
+                    expected.get(index).length());
+            assertTrue(offset + EntryHeader.HEADER_LENGTH + length <= REGION_SIZE, "index " + index);
+        }
+    }
+
+    @Test
+    void appendingCapacityIsConfiguredPerAppender() {
+        final File dir = tempDir.resolve("queue").toFile();
+        final QueueConfig config = smallConfig(false);
+        try (final Queue queue = Queue.open(dir, OpenMode.CREATE, config)) {
+            try (final Appender appender = queue.createAppender(AppenderConfig.configure().appendingCapacity(
+                    MAX_ENTRY_LENGTH));
+                 final AppendingContext context = appender.appending()) {
+                assertEquals(MAX_ENTRY_LENGTH, context.buffer().capacity());
+            }
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () ->
+                    queue.createAppender(AppenderConfig.configure().appendingCapacity(MAX_ENTRY_LENGTH + 1)));
+            assertEquals("Appending capacity " + (MAX_ENTRY_LENGTH + 1) + " exceeds the max entry length " +
+                    MAX_ENTRY_LENGTH + " of queue 'queue'", e.getMessage());
+            try (final Appender appender = queue.createAppender();
+                 final AppendingContext context = appender.appending()) {
+                assertEquals(SAFE_ENTRY_LENGTH, context.buffer().capacity());
+            }
         }
     }
 
@@ -434,10 +650,11 @@ class AppenderTest {
             append(appender, "first");
             append(appender, "second");
         }
-        for (final File file : queueFiles(dir, "_hdr", "_dat")) {
+        for (final File file : queueFiles(dir, "_head", "_data")) {
             final long allocated = allocatedBytes(file);
             final String message = file.getName() + " allocated " + allocated + " of " + file.length() + " bytes";
-            assertEquals(8L * REGION_SIZE, file.length(), message);
+            final long overlapSize = file.getName().contains("_data") ? PAYLOAD_OVERLAP_SIZE : 0;
+            assertEquals(8L * REGION_SIZE + overlapSize, file.length(), message);
             if (prefillFiles) {
                 assertTrue(allocated >= file.length(), message);
             } else if (OS.current() == OS.LINUX) {//APFS on macOS allocates the whole mapped file once it is closed
@@ -449,7 +666,8 @@ class AppenderTest {
     private static List<File> queueFiles(final File dir, final String... nameParts) {
         final List<File> files = new ArrayList<>();
         for (final File file : requireNonNull(dir.listFiles())) {
-            if (Arrays.stream(nameParts).anyMatch(file.getName()::contains)) {
+            if (file.getName().endsWith(QueueFiles.FILE_ENDING) &&
+                    Arrays.stream(nameParts).anyMatch(file.getName()::contains)) {
                 files.add(file);
             }
         }
@@ -462,27 +680,6 @@ class AppenderTest {
         final String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.US_ASCII).trim();
         assertEquals(0, process.waitFor(), "du exit code");
         return 1024L * Long.parseLong(output.split("\\s+")[0]);
-    }
-
-    @Test
-    void defaultConfigCopiesEncodedDataDirectlyFromPreviousRegion() {
-        assertTrue(keepsPreviousPayloadRegionMapped(QueueConfig.getDefault()));
-    }
-
-    private static boolean keepsPreviousPayloadRegionMapped(final QueueConfig config) {
-        return QueueMappingConfigs.keepsPreviousRegionMapped(
-                QueueMappingConfigs.payloadMappingConfig(config, config.appenderConfig()));
-    }
-
-    /** Encodes head, then ensures capacity for head and tail, which must not fit into the current region */
-    private static String appendGrowingAcrossRegion(final Appender appender, final String head, final String tail) {
-        try (final AppendingContext context = appender.appending(head.length())) {
-            context.buffer().putTextLatin1(0, head);
-            context.ensureCapacity(head.length() + tail.length());
-            context.buffer().putTextLatin1(head.length(), tail);
-            context.commit(head.length() + tail.length());
-        }
-        return head + tail;
     }
 
     @Test
@@ -503,9 +700,9 @@ class AppenderTest {
 
             try (final Poller poller = queue.createPoller()) {
                 final AtomicLong polled = new AtomicLong();
-                while (poller.poll((index, buffer, offset, length) -> {
-                    assertEquals(polled.getAndIncrement(), index);
-                    assertEquals((byte) index, buffer.getByte(offset));
+                while (poller.poll((header, buffer, offset, length) -> {
+                    assertEquals(polled.getAndIncrement(), header.index());
+                    assertEquals((byte) header.index(), buffer.getByte(offset));
                     return Move.NEXT;
                 }) == Poller.ENTRY_POLLED) {
                     //poll all
@@ -516,14 +713,171 @@ class AppenderTest {
     }
 
     @Test
-    void ensureCapacityOfClosedContextThrows() {
-        try (final Queue queue = Queue.open(tempDir.resolve("queue").toFile())) {
+    void creatingAppenderOnLongQueueCreatesNoHeaderFileNorExtendsOne() {
+        final File dir = tempDir.resolve("queue").toFile();
+        //one header region per rolled file, and sync mapping, so that no file is created ahead asynchronously
+        final QueueConfig config = QueueConfig.configure(longQueueConfig(false))
+                .maxHeaderFileSize(REGION_SIZE)
+                .rollHeaderFile(true)
+                .appenderConfig(appender -> appender.headerMappingStrategy(MappingStrategy.SyncMappingStrategy))
+                .toImmutableQueueConfig();
+        //last index in the fifth header file, just beyond a power of two: galloping used to probe up to the eighth
+        final int entries = 4 * REGION_SIZE / Headers.HEADER_LENGTH + 1;
+        final List<String> expected = new ArrayList<>();
+        try (final Queue queue = Queue.open(dir, OpenMode.CREATE, config);
+             final Appender appender = queue.createAppender()) {
+            appendLongQueue(appender, expected, 0, entries);
+        }
+        final List<String> headerFiles = headerFilesWithLengths(dir);
+        try (final Queue queue = Queue.open(dir, OpenMode.READ_WRITE, config);
+             final Appender ignored = queue.createAppender()) {
+            assertEquals(headerFiles, headerFilesWithLengths(dir));
+        }
+    }
+
+    @Test
+    void creatingAppenderOnNonRollingQueueDoesNotExtendHeaderFile() {
+        final File dir = tempDir.resolve("queue").toFile();
+        //header file growing by one region, and sync mapping, so that no region is mapped ahead asynchronously
+        final QueueConfig config = QueueConfig.configure(longQueueConfig(false))
+                .maxHeaderFileSize(4L * REGION_SIZE)
+                .rollHeaderFile(false)
+                .appenderConfig(appender -> appender.headerMappingStrategy(MappingStrategy.SyncMappingStrategy))
+                .toImmutableQueueConfig();
+        //last index in the third header region, just beyond a power of two: galloping used to probe the fourth
+        final int entries = 2 * REGION_SIZE / Headers.HEADER_LENGTH + 1;
+        final List<String> expected = new ArrayList<>();
+        try (final Queue queue = Queue.open(dir, OpenMode.CREATE, config)) {
             try (final Appender appender = queue.createAppender()) {
-                final AppendingContext context = appender.appending(4);
-                context.abort();
-                assertThrows(IllegalStateException.class, () -> context.ensureCapacity(8));
+                appendLongQueue(appender, expected, 0, entries);
+            }
+            final List<String> headerFiles = headerFilesWithLengths(dir);
+            try (final Appender appender = queue.createAppender()) {
+                assertEquals(headerFiles, headerFilesWithLengths(dir));
+                assertEquals(entries, appender.append(bytes(expected, "appended")));
+            }
+            assertEquals(expected, pollAll(queue.createPoller()));
+        }
+    }
+
+    @Test
+    void idleAppenderCatchesUpWithEntriesOfAnotherAppenderAcrossHeaderFiles() {
+        final File dir = tempDir.resolve("queue").toFile();
+        final QueueConfig config = QueueConfig.configure(longQueueConfig(false))
+                .maxHeaderFileSize(REGION_SIZE)
+                .rollHeaderFile(true)
+                .toImmutableQueueConfig();
+        final List<String> expected = new ArrayList<>();
+        try (final Queue queue = Queue.open(dir, OpenMode.CREATE, config);
+             final Appender idle = queue.createAppender();
+             final Appender busy = queue.createAppender()) {
+            assertEquals(0, idle.append(bytes(expected, "idle-0")));
+            appendLongQueue(busy, expected, 1, LONG_QUEUE_ENTRIES);
+            assertEquals(LONG_QUEUE_ENTRIES, idle.append(bytes(expected, "idle-1")));
+            assertEquals(LONG_QUEUE_ENTRIES + 1, busy.append(bytes(expected, "busy")));
+            assertEquals(LONG_QUEUE_ENTRIES + 2, idle.append(bytes(expected, "idle-2")));
+            assertEquals(expected, pollAll(queue.createPoller()));
+        }
+    }
+
+    @Test
+    void appenderMovesHeaderBackToEndIndexAfterCatchUpSearchThrew() {
+        final File dir = tempDir.resolve("queue").toFile();
+        final QueueConfig config = smallConfig(false);
+        final QueueFiles files = new QueueFiles(dir);
+        final List<String> expected = new ArrayList<>();
+        try (final Queue queue = Queue.open(dir, OpenMode.CREATE, config);
+             final QueueMetaFile meta = QueueMetaFileTest.open(files.metaFile());
+             final FailingProbeMappings mappings = new FailingProbeMappings(
+                     AppenderMappings.create(files, meta, config, config.appenderConfig()));
+             final Appender failing = new AppenderImpl("queue", mappings, config, config.appenderConfig(), () -> {},
+                     (DurabilityImpl) queue.durability(), LifecycleListener.NO_OP);//safe: QueueImpl's durability
+             final Appender other = queue.createAppender()) {
+            assertEquals(0, failing.append(bytes(expected, "failing-0")));
+            appendLongQueue(other, expected, 1, 6);
+
+            //the catch-up search from index 1 throws after probing an empty slot beyond the end index 6
+            mappings.failProbesOnceEmptySlotProbed();
+            assertThrows(UncheckedIOException.class, () -> failing.append(new byte[]{1}));
+            assertTrue(Headers.indexForHeaderPosition(mappings.header().position()) > 6);
+
+            //claiming that slot would leave a gap in the headers, ending the queue for readers
+            mappings.stopFailingProbes();
+            assertEquals(6, failing.append(bytes(expected, "failing-6")));
+            assertEquals(expected, pollAll(queue.createPoller()));
+        }
+    }
+
+    /** Appender mappings whose header mapping fails probes on request, delegating to the given mappings otherwise */
+    private static final class FailingProbeMappings implements AppenderMappings {
+        final AppenderMappings mappings;
+        final DynamicMutableMapping header;
+        boolean failProbes;
+        boolean emptySlotProbed;
+
+        FailingProbeMappings(final AppenderMappings mappings) {
+            this.mappings = requireNonNull(mappings);
+            final DynamicMutableMapping realHeader = mappings.header();
+            this.header = mock(DynamicMutableMapping.class, delegatesTo(realHeader));
+            doAnswer(invocation -> {
+                if (failProbes && emptySlotProbed) {
+                    throw new UncheckedIOException(new IOException("Injected probe failure"));
+                }
+                final boolean moved = realHeader.moveToExisting(invocation.getArgument(0), invocation.getArgument(1));
+                emptySlotProbed = moved && realHeader.buffer().getLongAcquire(0) == Headers.NULL_HEADER;
+                return moved;
+            }).when(header).moveToExisting(anyLong(), anyInt());
+        }
+
+        void failProbesOnceEmptySlotProbed() {
+            failProbes = true;
+            emptySlotProbed = false;
+        }
+
+        void stopFailingProbes() {
+            failProbes = false;
+        }
+
+        @Override
+        public int appenderId() {
+            return mappings.appenderId();
+        }
+
+        @Override
+        public DynamicMutableMapping header() {
+            return header;
+        }
+
+        @Override
+        public DynamicMutableMapping payload() {
+            return mappings.payload();
+        }
+
+        @Override
+        public boolean payloadFileExisted() {
+            return mappings.payloadFileExisted();
+        }
+
+        @Override
+        public boolean isClosed() {
+            return mappings.isClosed();
+        }
+
+        @Override
+        public void close() {
+            mappings.close();
+        }
+    }
+
+    private static List<String> headerFilesWithLengths(final File dir) {
+        final List<String> files = new ArrayList<>();
+        for (final File file : requireNonNull(dir.listFiles())) {
+            if (file.getName().contains("_head") && file.getName().endsWith(QueueFiles.FILE_ENDING)) {
+                files.add(file.getName() + ":" + file.length());
             }
         }
+        files.sort(null);
+        return files;
     }
 
     @Test
@@ -546,24 +900,69 @@ class AppenderTest {
     }
 
     @Test
-    void invalidCommitLengthThrowsAndClosesContext() {
+    void invalidCommitLengthThrowsAndKeepsContextOpen() {
         final File dir = tempDir.resolve("queue").toFile();
         try (final Queue queue = Queue.open(dir);
              final Appender appender = queue.createAppender()) {
-            final AppendingContext negative = appender.appending(4);
-            assertThrows(IllegalArgumentException.class, () -> negative.commit(-1));
-            assertTrue(negative.isClosed());
+            final AppendingContext context = appender.appending(4);
+            context.buffer().putTextLatin1(0, "kept");
+            assertThrows(IllegalArgumentException.class, () -> context.commit(-1));
+            assertThrows(IllegalArgumentException.class, () -> context.commit(5));
+            assertFalse(context.isClosed());
+            assertEquals("kept", text(context.buffer()));
+            context.commit(4);
+            assertEquals(List.of("kept"), pollAll(queue.createPoller()));
+        }
+    }
 
-            final AppendingContext tooLong = appender.appending(4);
-            assertThrows(IllegalArgumentException.class, () -> tooLong.commit(5));
-            assertTrue(tooLong.isClosed());
+    @Test
+    void committedContextIsClosedRejectingCommitAndIgnoringAbort() {
+        final File dir = tempDir.resolve("queue").toFile();
+        try (final Queue queue = Queue.open(dir);
+             final Appender appender = queue.createAppender()) {
+            final AppendingContext context = appender.appending(4);
+            context.buffer().putTextLatin1(0, "once");
+            assertEquals(0, context.commit(4));
+            assertTrue(context.isClosed());
+            assertEquals(0, context.buffer().capacity());
+            assertThrows(IllegalStateException.class, () -> context.commit(4));
+            assertThrows(IllegalStateException.class, () -> context.commit(-1));
+            context.abort();
+            context.close();
+            assertEquals(List.of("once"), pollAll(queue.createPoller()));
+        }
+    }
 
-            final AppendingContext aborted = appender.appending(4);
-            aborted.abort();
-            assertThrows(IllegalStateException.class, () -> aborted.commit(4));
-
+    @Test
+    void abortedContextIsClosedRejectingCommitAndIgnoringAbort() {
+        final File dir = tempDir.resolve("queue").toFile();
+        try (final Queue queue = Queue.open(dir);
+             final Appender appender = queue.createAppender()) {
+            final AppendingContext context = appender.appending(4);
+            context.buffer().putTextLatin1(0, "lost");
+            context.abort();
+            assertTrue(context.isClosed());
+            assertEquals(0, context.buffer().capacity());
+            context.abort();
+            context.close();
+            assertThrows(IllegalStateException.class, () -> context.commit(4));
             append(appender, "ok");
             assertEquals(List.of("ok"), pollAll(queue.createPoller()));
+        }
+    }
+
+    @Test
+    void closingAppenderAbortsOpenContext() {
+        final File dir = tempDir.resolve("queue").toFile();
+        try (final Queue queue = Queue.open(dir)) {
+            final Appender appender = queue.createAppender();
+            final AppendingContext context = appender.appending(4);
+            context.buffer().putTextLatin1(0, "lost");
+            appender.close();
+            assertTrue(context.isClosed());
+            assertEquals(0, context.buffer().capacity());
+            assertThrows(IllegalStateException.class, () -> context.commit(4));
+            assertEquals(0, queue.createIndexReader().size());
         }
     }
 
@@ -588,8 +987,8 @@ class AppenderTest {
              final Appender appender = queue.createAppender()) {
             assertThrows(IllegalArgumentException.class, () -> appender.appending(MAX_ENTRY_LENGTH + 1));
             assertThrows(IllegalArgumentException.class, () -> appender.append(new byte[MAX_ENTRY_LENGTH + 1]));
-            try (final AppendingContext context = appender.appending(4)) {
-                assertThrows(IllegalArgumentException.class, () -> context.ensureCapacity(MAX_ENTRY_LENGTH + 1));
+            try (final AppendingContext context = appender.appending()) {
+                assertThrows(IllegalArgumentException.class, () -> context.commit(SAFE_ENTRY_LENGTH + 1));
             }
             append(appender, filler(MAX_ENTRY_LENGTH, 0));
             assertEquals(1, queue.createIndexReader().size());
@@ -610,9 +1009,9 @@ class AppenderTest {
         }
     }
 
-    /** Filler entry that leaves the given number of bytes in its payload region, including the next length prefix */
-    private static String fillerLeavingBytesInRegion(final int bytes) {
-        return filler(REGION_SIZE - bytes - Integer.BYTES, 0);
+    /** Filler entry that leaves 128 bytes in its payload region, including the next length prefix */
+    private static String fillerLeaving128BytesInRegion() {
+        return filler(REGION_SIZE - 128 - EntryHeader.HEADER_LENGTH, 0);
     }
 
     private static QueueConfig payloadRegionCacheConfig(final boolean asyncMapping,
@@ -650,6 +1049,7 @@ class AppenderTest {
         return QueueConfig.configure()
                 .headerRegionSize(REGION_SIZE)
                 .payloadRegionSize(REGION_SIZE)
+                .payloadOverlapSize(PAYLOAD_OVERLAP_SIZE)
                 .minHeaderFileSize(0)
                 .maxHeaderFileSize(16L * REGION_SIZE)
                 .minPayloadFileSize(0)
@@ -685,6 +1085,10 @@ class AppenderTest {
         final AppendingContext context = appender.appending(entry.length());
         context.buffer().putTextLatin1(0, entry);
         context.abort();
+    }
+
+    private static String text(final MemoryBuffer buffer) {
+        return buffer.getTextLatin1(0, buffer.capacity());
     }
 
     private static String filler(final int length, final int seed) {

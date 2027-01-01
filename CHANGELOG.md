@@ -6,9 +6,59 @@ Notable changes per release. Entries are curated from the commits since the prev
 ## 3.0 (unreleased)
 
 ### Breaking changes
-- Mappings and queues expose mmap-core's memory buffers instead of Agrona's: `Mapping.buffer()` and
-  `AppendingContext.buffer()` return a `MutableMemoryBuffer`, `Entry.buffer()` and the buffer passed to
-  `EntryHandler.onEntry(..)` are `MemoryBuffer`s, and `Appender.append(MemoryBuffer, int, int)` replaces
+- `RegionMapping`, `ElasticMapping` and `AdaptiveMapping` are merged into `DynamicMapping`, which maps a slice of the
+  file of any length up to the end of the region its position lies in. Moves without a length map the length last
+  requested: `DynamicMapping.STRETCH_LENGTH`, the default, stretches to the region end at every move, as the former
+  elastic mapping did, and an explicit length maps exactly that length, throwing `IllegalArgumentException` if it does
+  not fit at the new position, where the former adaptive mapping shortened it. `Mappings.dynamicMapping(..)` replaces
+  `regionMapping(..)`, `elasticMapping(..)` and `adaptiveMapping(..)`, and `MappingPool.acquireMapping()` the three
+  acquire methods. The region methods are gone (`regionOffset()`, `regionStartPosition()`, `positionStepSize()`,
+  `moveToRegion(..)` and the moves to the first, next, previous or current region): move to the position instead, with
+  the region arithmetic of `regionMetrics()` if needed. `DynamicMapping` and `MappingPool` no longer extend
+  `RegionAware`: the region size is `regionMetrics().regionSize()`. `maxLength()` is renamed to
+  `maxLengthAtCurrentPosition()`.
+- Mappings for reading only and mutable mappings are separate types: `Mapping`, `FixedMapping`, `DynamicMapping` and
+  `MappingPool` are for reading only, `Mapping.buffer()` returning a `MemoryBuffer`, and the new `MutableMapping`,
+  `FixedMutableMapping`, `DynamicMutableMapping` and `MutableMappingPool` extend them for writing, `buffer()` returning
+  a `MutableMemoryBuffer`. `Mappings.fixedMutableMapping(..)`, `dynamicMutableMapping(..)` and `mutableMappingPool(..)`
+  create the mutable ones. The `@Unsafe` factories taking a `FileMapper` or `RegionMapper` are removed from `Mappings`.
+  `OpenMode` is now a sealed interface over the new enums `ReadOnlyOpenMode` (`READ_ONLY`, `READ_ONLY_LAZY`) and
+  `ReadWriteOpenMode` (`READ_WRITE`, `CREATE`, `OPEN_OR_CREATE`, `RECREATE`), whose constants it also defines, so that
+  `OpenMode.READ_ONLY` and the others still work; the mapping factories take the enum of their kind, so that a mutable
+  mapping of a file opened for reading only, or the reverse, does not compile. `Queue.open(..)` still takes any
+  `OpenMode`. As `OpenMode` is no longer an enum, `OpenMode.values()` and `valueOf(..)` are gone, and switches need the
+  enum types.
+- Dynamic mappings map every region with an overlap beyond its end, the first bytes of the next region, so that at least
+  the overlap size of contiguous bytes is accessible from any position: `MappingConfig.overlapSize()`, unless set
+  (`MappingConfig.OVERLAP_SIZE_AUTO`) chosen for the file when a mapping is created, 0 on `hugetlbfs`, elsewhere 64 KB
+  or the value of system property `mmap.mapping.overlapSize`; at most the region size, so that a region smaller than
+  64 KB needs a smaller overlap. The max length at a position and `DynamicMapping.STRETCH_LENGTH` extend to the end of
+  the overlap, and the new `DynamicMapping.safeLength(alignment)` is the length that fits at every aligned position. The
+  last region of a file is mapped with its overlap too, so that **files are physically larger than the max file size by
+  the overlap size**; with rolling files, this tail is not continued in the next file. A file must be read with an
+  overlap size no larger than the one it was written with, or the last region of the file never becomes available to the
+  reader. `overlapSize(0)` restores the previous behaviour and file sizes. `RegionMetrics` has the new `overlapSize()`,
+  `mappingSize()`, `maxLengthAtPosition(..)` and `safeLength(..)`, and no longer extends `RegionAware`, which is
+  removed; the `@Unsafe` `RegionMappers` factories take `RegionMetrics` instead of a region size.
+- Queues map their payload with an overlap, the payload overlap size stored in the queue layout,
+  `QueueLayoutConfig.payloadOverlapSize()`: unless set through `QueueConfigurator.payloadOverlapSize(..)`
+  (`QueueLayoutConfig.PAYLOAD_OVERLAP_SIZE_AUTO`), chosen when the queue is created, 0 on `hugetlbfs`, elsewhere 64 KB
+  or the value of system property `mmap.queue.payloadOverlapSize`, if not set of `mmap.mapping.overlapSize`; a
+  non-negative multiple of 4096 up to the payload region size, on `hugetlbfs` 0 or a multiple of the huge page size,
+  checked whenever a queue is opened, also with an existing queue. An entry up to the new
+  `QueueLayoutConfig.safeEntryLength()`, equal to the payload overlap size, fits at every position, also across region
+  and file ends; the new `Appender.appending()` has this capacity by default, or 1 KB without overlap, and the new
+  `AppenderConfig.appendingCapacity()` (system property `mmap.queue.appenderAppendingCapacity`) sets it.
+  `Appender.appending(capacity)` and the `append(..)` methods accept entries up to the new
+  `QueueLayoutConfig.maxEntryLength()`, the payload region size plus the payload overlap size minus 8 bytes (was the
+  payload region size minus 4 bytes), starting a longer entry at the next payload region if it does not fit at the next
+  position. **`AppendingContext.ensureCapacity(..)` is removed**: use `appending()`, or `appending(capacity)` with the
+  capacity needed. The new `Queue.layout()` returns the layout stored with the queue. Payload files are larger than the
+  max payload file size by the overlap size. The queue format version is 3: queues created with earlier versions can't
+  be opened.
+- Mappings and queues expose mmap-core's memory buffers instead of Agrona's: `MutableMapping.buffer()` and
+  `AppendingContext.buffer()` return a `MutableMemoryBuffer`, `Mapping.buffer()`, `Entry.buffer()` and the buffer
+  passed to `EntryHandler.onEntry(..)` are `MemoryBuffer`s, and `Appender.append(MemoryBuffer, int, int)` replaces
   `append(DirectBuffer, int, int)`. The buffers of read-only mappings are read-only: writes throw
   `ReadOnlyBufferException` instead of failing in the JVM. The buffers are little endian, the native byte order that
   Agrona's used on the usual platforms, so the file format is unchanged there.
@@ -27,34 +77,163 @@ Notable changes per release. Entries are curated from the commits since the prev
   `CpuPinning` and `CpuBinding`, and from `org.tools4j.mmap.mapping.impl` the public `CpuLists` and `SystemCpus`;
   `PinnedThreadFactory` and `PinnedCpuBinding` are no longer public, as `CpuPinning.threadFactory(..)` and
   `pinCurrentThread(..)` create them.
+- `FileChannels`, mapping and unmapping file regions by address, moved from `org.tools4j.mmap.mapping.unsafe` to
+  `org.tools4j.mmap.core.internal` in `mmap-core`, next to the file locks reaching the same JDK internals.
 - Async runtimes wait with mmap-core's `Idler` (`org.tools4j.mmap.core.idle`) instead of Agrona's `IdleStrategy`:
   `AsyncRuntime.create(..)`, `AsyncRuntimeInstances.newMappingRuntime(..)` and `newUnmappingRuntime(..)`, and the
-  configurators' `mappingRuntimeUsing(..)` and `unmappingRuntimeUsing(..)` take an `Idler` or a `Supplier` of idlers,
-  e.g. `Idler.backoff()`, `Idler.backoff(maxSpins, maxYields, minParkNanos, maxParkNanos)` or
-  `IdleMode.BUSY_SPIN.newIdler()`. The system properties `mmap.mapping.async.mappingRuntimeIdleStrategy` and
-  `mmap.mapping.async.unmappingRuntimeIdleStrategy` are renamed to `mmap.mapping.async.mappingRuntimeIdler` and
-  `mmap.mapping.async.unmappingRuntimeIdler`, accepting `NO_OP`, `BUSY_SPIN`, `YIELDING` or `BACKOFF` (the default)
-  besides class names, and `MappingConfigurations.default(Un)mappingRuntimeIdleStrategySupplier()` to
-  `default(Un)mappingRuntimeIdlerSupplier()`.
+  configurators' `mappingRuntimeUsing(..)` and `unmappingRuntimeUsing(..)` take an `Idler`, e.g. `Idler.backoff()`,
+  `Idler.backoff(maxSpins, maxYields, minParkNanos, maxParkNanos)` or `IdleMode.BUSY_SPIN.idler()`. Idlers keep no
+  state: `int idle(int idleCount)` gets the number of idles since the last work and returns it incremented, so that
+  one idler serves all threads, and the configurators no longer take a `Supplier` of idlers. The system properties
+  `mmap.mapping.async.mappingRuntimeIdleStrategy` and `mmap.mapping.async.unmappingRuntimeIdleStrategy` are renamed
+  to `mmap.mapping.async.mappingRuntimeIdler` and `mmap.mapping.async.unmappingRuntimeIdler`, accepting `NO_OP`,
+  `BUSY_SPIN`, `YIELDING` or `BACKOFF` (the default) besides the class name of an idler, instantiated once per
+  property value, and `MappingConfigurations.default(Un)mappingRuntimeIdleStrategySupplier()` is replaced by
+  `default(Un)mappingRuntimeIdler()`.
 - Agrona is no longer a dependency of `mmap-mapping` and `mmap-queue`: applications using Agrona themselves need
   their own dependency on it. It remains an optional dependency of `mmap-core` for CPU pinning on Java 17 to 21.
+- The `@Unsafe` `FileMapper.map(..)`, `RegionMapper.map(..)` and `RegionMapper.mapInternal(..)` take a `MappingMode`
+  (replacing the pre-touch flag; `RegionMapper.map(position)` has no overload without it): `MAP_OR_CREATE` creates or
+  extends the file as needed, `MAP_AND_TOUCH` also touches the pages (the former pre-touch), and the new
+  `MAP_IF_EXISTS` maps only what exists, returning `NULL_ADDRESS` instead of creating or extending the file; read-only
+  mappers ignore it.
+- Queues that sync, the default on a disk, are recovered after a crash (see Added): with the default recovery mode
+  `MANUAL`, **opening a queue for writing after a crash fails with `RecoveryRequiredException`** if invalid entries
+  would have to be removed, until the queue is repaired with `QueueAdmin` or `mmap-admin`, or opened with an automatic
+  recovery mode; readers opened meanwhile wait for the recovery.
+- `Poller.poll(..)` returns the new `Poller.PENDING_RECOVERY` (-4) while the queue awaits recovery, and
+  `HANDLER_ERROR`, `UNKNOWN_ERROR` and `CLOSED` move from -4, -5 and -6 to -5, -6 and -7: recompile code using them,
+  as the compiler inlines the constants.
+- **File locking and the names of queue files changed: processes of 2.x and 3.0 must never use the same files at the
+  same time**, as neither sees the locks of the other.
+  - Data files are never locked any more, as on Linux and macOS, closing any descriptor of a file releases all locks
+    of the process on it, also one held through another descriptor. Read-write file mappers lock an empty lock file
+    next to the data file instead, while they create, initialise or extend it: named like it, with its ending replaced
+    by `.lck`, or `.lck` appended if it has none, for instance `data.lck` for `data.map`; the files of a stream of
+    rolling files share the lock file of their base file. A fixed mapping opened with `OpenMode.READ_WRITE` of a file
+    long enough already creates none, as it never extends the file. Lock files are only ever locked, never read or
+    written, and stay next to the data files.
+  - The queue files are renamed: `<name>_meta.mmq`, `<name>_head.mmq` and `<name>_data_<id>.mmq` (were `_met`,
+    `_hdr` and `_dat_<id>`), next to the new sync file `<name>_sync.mmq`. The appender IDs (were in `_ids`) are kept
+    in the meta file, after the layout, which is written through a mapping, is 128 bytes long (or longer, the bytes
+    beyond ignored) and has a CRC-32C of its layout, so that a corrupt meta file is rejected. A queue is locked
+    through lock files created with it: the open lock `<name>_open.lck`, held while opening, closing and creating the
+    queue (it replaces the lock on the meta file), the writer lock `<name>_writ.lck`, held by every queue instance
+    open for writing, and the reader lock `<name>_read.lck`, besides one lock file per growing file stream, for
+    instance `<name>_head.lck`; see [Locks](docs/crash-recovery.md#locks).
+  - Queues of earlier versions can't be opened anyway, as the queue format version is 3.
 
 ### Added
 - Memory buffers in `mmap-core` (`org.tools4j.mmap.core.buffer`, entry point `MemoryBuffers`), to replace Agrona's
   buffers: flyweights wrapping direct memory, byte buffers and arrays, and buffers of fixed or expandable capacity,
-  little endian and bounds checked, with ordered and atomic access on direct memory and `long[]`-backed heap memory.
-  Memory is accessed through `jdk.internal.misc.Unsafe`, or with `-Dmmap.core.memoryAccess=FFM` through the Foreign
-  Function and Memory API on Java 22 or later; the alignment check of ordered accesses can be disabled with
-  `-Dmmap.core.alignmentCheck=false`.
+  also over an existing `byte[]`, `long[]` or `ByteBuffer` (`MemoryBuffers.wrap(..)`), little endian and bounds
+  checked, with ordered and atomic access on direct memory and `long[]`-backed heap memory. `MemoryBuffers.slice(..)`
+  shares a range of another buffer's memory, read-only if that buffer is, `readOnly(..)` returns a read-only view of
+  a buffer or a range that cannot be written through, not even after a cast, and `copyOf(..)` a writable copy in the
+  same kind of memory, heap or direct, with ordered access. `byteArray()`, `longArray()` and `byteBuffer()` return the
+  array or byte buffer holding a buffer's memory, `wrapOffset()` the offset of index 0 in it, to pass it to APIs
+  taking arrays or byte buffers. Memory is accessed through `jdk.internal.misc.Unsafe`, or with
+  `-Dmmap.core.memoryAccess=FFM` through the Foreign Function and Memory API on Java 22 or later; the alignment check
+  of ordered accesses can be disabled with `-Dmmap.core.alignmentCheck=false`.
 - CPU pinning no longer needs Agrona and supports Linux on all architectures: the CPU affinity is set through the
   Foreign Function and Memory API on Java 22 or later, otherwise through Agrona if on the class path (now an optional
   dependency of `mmap-core`), otherwise through the `taskset` command; the system property `mmap.core.threadAffinity`
   (`AUTO`, the default, `FFM`, `AGRONA`, `TASKSET` or `NONE`) chooses one, and `CpuPinning.mode()` returns the one in
-  use. Pinning through FFM or Agrona needs `--enable-native-access=ALL-UNNAMED` to avoid a warning by the JVM, for
-  FFM since Java 22 and for Agrona since Java 24. `CpuPinning.currentThreadAffinity()` returns the CPUs the calling thread may run on.
+  use. Pinning through FFM or Agrona needs `--enable-native-access=ALL-UNNAMED` to avoid a warning by the JVM, for FFM
+  since Java 22 and for Agrona since Java 24. `CpuPinning.currentThreadAffinity()` returns the CPUs the calling thread
+  may run on.
+- The file initialiser `ZERO` allocates new file space with `fallocate` on 64-bit Linux with Java 22 or later instead
+  of writing zeros, holding the file lock for microseconds rather than about a millisecond per 2 MB and writing no
+  zeros to disk before the data; it needs native access, enabled with `--enable-native-access=ALL-UNNAMED`. The system
+  property `mmap.mapping.zeroFill` selects the mode: `AUTO` (the default, allocating if native access is enabled),
+  `FALLOCATE` (allocating whenever the JVM allows it, warning when writing zeros instead) or `WRITE` (always writing
+  zeros), see [Zero fill](docs/jvm-options.md#zero-fill). A file system without `fallocate` is detected once per file.
+- Mapping ahead pre-touches pages with one `madvise` call on 64-bit Linux 5.14 or later with Java 22 or later instead
+  of touching every page: `MADV_POPULATE_WRITE` for writable mappings, about three times as fast on a disk, and
+  `MADV_POPULATE_READ` for read-only ones, which were not pre-touched before; it needs native access, enabled with
+  `--enable-native-access=ALL-UNNAMED`. The system property `mmap.mapping.preTouch` selects the mode: `AUTO` (the
+  default, through `madvise` if native access is enabled), `MADVISE` (whenever the JVM allows it, warning when
+  touching instead) or `TOUCH` (always touching), see [Pre-touching](docs/jvm-options.md#pre-touching).
+- Writable files and queues on `hugetlbfs`, mapped with huge pages: region, overlap and file sizes must be multiples of
+  the huge page size, new file space is allocated through `fallocate` or by extending the file, never written
+  (`MINUS_ONE` and zero fill mode `WRITE` are rejected there), and queues there don't sync (sync mode `ON` is rejected)
+  and have a meta file of one huge page; a queue's stored layout is checked when it is opened, see
+  [Huge pages](docs/mappings.md#huge-pages) and [Huge pages](docs/queues.md#huge-pages) of queues.
+- `ErrorLogThrottle` (`org.tools4j.mmap.core.logging`), which the logging error listener uses to suppress
+  repetitions of recent errors, is public, so that own error listeners can throttle alike, with the repeat interval
+  and the clock measuring it (`NanoClock` in `org.tools4j.mmap.core.base`) as options.
+- `DynamicMapping.moveToExisting(position)` and `moveToExisting(position, length)` move only to regions the file
+  already has, returning false instead of creating the file or extending it, for instance to search a file without
+  growing it.
+- `Mappings.mappedBytes()` and `Mappings.mappingCount()` return the bytes and the number of memory mappings
+  currently mapped by the library in the JVM, for monitoring the address space it takes, the number of mappings
+  against limits such as Linux's `vm.max_map_count`, or that closing releases all mappings.
 - Queues can log lifecycle events differently from the mapping module, with the system property
   `mmap.queue.lifecycleListener`, accepting the values of `mmap.mapping.lifecycleListener`, whose value it uses if not
   set.
+- `Queue.close()` warns through the error listener of each appender, poller and reader still open that another thread
+  created, before closing any of them: that thread should have closed it, and closing one still in use can crash the
+  JVM, which the warning then precedes.
+- **Durability:** queues sync their entries to disk, so that they survive a crash of the machine, see
+  [Durability](docs/queues.md#durability). Whether a queue syncs is part of its layout: `SyncMode` `ON`, `OFF` or
+  `AUTO` (the default, off only on a file system in memory such as tmpfs; `SyncMode.resolve(directory)` tells how it
+  resolves), set with `QueueConfigurator.syncMode(..)` or `mmap.queue.syncMode`. `Queue.durability()` returns the
+  queue's `Durability`: `durableIndex()`, `syncState()` (`OFF`, `OK`, `ABORTED` or `FAILED`), `requestSync(index)` and
+  `sync(index, maxWait, unit)`; a syncer syncs the entries of all appenders of all processes in rounds, on request and
+  at an optional interval. `Appender.requestSync()`, `sync(maxWait, unit)`, `isSynced()` and `lastAppendedIndex()`
+  sync the entries appended through an appender; closing an appender requests them, and closing the queue syncs the
+  requested entries, waiting up to a close timeout. Appenders and readers implement `DurabilityStatus`. Configured with
+  `QueueConfigurator.durabilityConfig(..)`: the sync interval, the syncer runtime and its idler, the close timeout, and
+  the thresholds of the warnings that syncing falls behind, lags behind (`maxSyncLag`, default 1 s) or stalls in a
+  round (`maxSyncRoundTime`, default 200 ms); system properties `mmap.queue.syncInterval`,
+  `mmap.queue.syncerRuntimeIdler`, `mmap.queue.syncerRuntimeSharingPolicy`, `mmap.queue.syncCloseTimeout`,
+  `mmap.queue.maxSyncLag` and `mmap.queue.maxSyncRoundTime`.
+- Readers of durable entries only: `ReaderConfigurator.durableOnly(true)`, or `mmap.queue.pollerDurableOnly`,
+  `mmap.queue.entryReaderDurableOnly` and `mmap.queue.entryIteratorDurableOnly`, make a poller, entry reader or entry
+  iterator read the entries up to the durable index only. `IndexReader.durableOnly()` and `lastCommittedIndex()`, the
+  last entry appended, durable or not, next to `lastIndex()`, the last one the reader can read.
+- **Checksums:** appenders store a CRC-32C with each entry, of its length and data, bound to its index;
+  `EntryHeader.storedChecksum()` and `computeChecksum()` differ if an entry is corrupt. Part of the queue layout:
+  `ChecksumMode` `ON`, `OFF` or `AUTO` (the default, following the sync mode), set with
+  `QueueConfigurator.checksumMode(..)` or `mmap.queue.checksums`. `Checksums` in `mmap-core` computes CRC-32 and
+  CRC-32C over a range of a `MemoryBuffer` without allocating.
+- **Crash recovery:** a queue that syncs is recovered after a crash, see [Crash recovery](docs/crash-recovery.md). The
+  first writer to open after a writer crashed validates the entries after the durable index, an entry being invalid if
+  its header is missing before a later one (a gap), its payload is missing, its length invalid or its checksum fails,
+  and acts as the `RecoveryMode` defines: `AUTO_TRUNCATE_AT_FIRST_INVALID`, `AUTO_TRUNCATE_TO_DURABLE`, or `MANUAL`
+  (the default), which throws `RecoveryRequiredException` instead of removing entries; set with
+  `DurabilityConfigurator.recoveryMode(..)` or `mmap.queue.recoveryMode`. Readers of a queue awaiting recovery wait
+  for it, allocating nothing: pollers return `Poller.PENDING_RECOVERY`, and `syncState()` returns the new
+  `SyncState.RECOVERY_PENDING`; without write access to the lock files, a reader checks the entries itself. A copy of
+  a queue is recovered as a queue without durable entries, as it is not known to be on disk; it is recognised by the
+  inode number of the sync file and, on Linux with Java 22 or later and native access enabled, its birth time, as
+  Linux reuses the inode numbers of deleted files, for instance of a queue a backup is restored over. After a failed
+  sync, the queue cannot be opened for writing until it is repaired. Recoveries are reported as warnings.
+- Queues on network file systems: opening one warns, as memory-mapped files are not coherent across hosts; a writer
+  refuses to join a writer that started on another host, or on this host before it rebooted, through the boot ID
+  stored with each term; lock timeouts name a stale lock of a crashed host as a cause, with the advice to break the
+  locks.
+- `QueueAdmin` (package `org.tools4j.mmap.queue.admin`) and its command line tool `mmap-admin` (published as
+  `mmap-queue-<version>-admin.zip`), maintaining an existing queue: layout and size, validating, enabling and disabling
+  checksums, copying (`copyTo(..)`, also with another layout and a filter removing entries), compacting, deleting
+  entries, truncating, deleting unused files and releasing the appender IDs of crashed processes; see
+  [Queue admin](docs/queues.md#queue-admin). For crash recovery, `status()` returns a `QueueStatus`, with whether a
+  writer is alive, the terms, the durable index and the findings after it with the entries each repair strategy would
+  remove, and `inspect(..)` passes every entry with its finding, both reading the queue without opening it;
+  `repair(RepairStrategy)` (`TRUNCATE_AT_FIRST_INVALID`, `REMOVE_INVALID` or `TRUNCATE_TO_DURABLE`) and
+  `repair(RepairDecider)`, deciding per entry, repair a queue, completed by the next admin operation if interrupted;
+  `breakLocks()` breaks the stale locks of a crashed host on a network file system. The tool has the commands `info`,
+  `dump`, `repair`, with `--dry-run` and `--interactive`, and `break-locks`.
+- `MutableMapping.sync()`, `sync(position)` and `sync(position, length)` write the modified pages of a mapping to disk
+  and wait until they are written: `msync` on Linux and macOS, `FlushViewOfFile` and `FlushFileBuffers` on Windows.
+- Close timeouts for async mapping and unmapping: closing finishes the pending work of the background task during the
+  first four fifths of the timeout, then stops it, reporting a timeout to the error listener; 5 s by default,
+  `AsyncMappingConfigurator.closeTimeout(..)` and `AsyncUnmappingConfigurator.closeTimeout(..)`, or
+  `mmap.mapping.async.mappingCloseTimeout` and `mmap.mapping.async.unmappingCloseTimeout`.
+- `mmap-perf` options for the mmap queue: `--checksums`, `--sync`, `--sync-interval`, `--sync-request <n>` (senders
+  request a sync after every n messages), `--durable-only` (receivers read durable messages only, so that the latency
+  includes syncing) and `--syncer-idler`; the script `mmap-perf-sync` in its distribution runs a matrix of durable
+  message latencies, see [Benchmarks](docs/benchmarks.md#durability).
 
 ### Changed
 - The only JVM option needed is `--add-exports java.base/jdk.internal.misc=ALL-UNNAMED` (or `--add-opens`):
@@ -64,8 +243,23 @@ Notable changes per release. Entries are curated from the commits since the prev
   region crossing with three region mapper types: the region mappers declare all methods themselves rather than
   sharing default methods, as the new annotation `@OverrideAll` (`org.tools4j.mmap.core.base`) on `RegionMapper` asks
   of all its implementations.
+- File locks allocate nothing any more, and closing a mapping no longer releases a lock that another mapping of the
+  same file in the JVM holds at the time, as the handles of a lock file in the JVM share its channels.
+- `AppendingContext.commit(length)` with an invalid length throws without closing the context, so that the entry can
+  still be committed with a valid length or aborted; it used to abort the entry.
+- An appender that fell behind other appenders catches up with a galloping search for the end of the queue, reading
+  about 2·log2(n) headers for n entries appended meanwhile instead of all n.
 
 ### Fixed
+- Creating an appender no longer creates or extends header files: its search for the end of the queue probed up to
+  the next power of two of the last index, creating rolled header files or extending a non-rolling one up to there.
+- `DynamicMapping.findLast(..)` and `binarySearchLast(..)` no longer create or extend files: probing beyond the last
+  match of a mutable mapping extended the file or created rolling files, and threw beyond the max file size of a
+  non-rolling file.
+- Closing an appender aborts its open appending context, whose buffer then has zero capacity and whose commit throws
+  `IllegalStateException`; the buffer used to stay wrapped around the unmapped payload, so that accessing it could
+  crash the JVM, and a commit threw `IndexOutOfBoundsException`. An aborted context's buffer has zero capacity too,
+  as documented.
 - A queue meta file without magic number that is longer than a meta file is rejected as foreign instead of being
   treated as an incomplete meta file and overwritten, and a meta file longer than its format defines is rejected.
 
@@ -138,9 +332,8 @@ Notable changes per release. Entries are curated from the commits since the prev
 and there is no migration, since 1.0 is considered a draft release that is not publicly used yet.
 
 ### Breaking changes
-- Module `mmap-region` renamed to `mmap-mapping`, packages `org.tools4j.mmap.region.*` to
-  `org.tools4j.mmap.mapping.*`.
-- New queue file format: a meta file (`<name>_meta.mmq`) stores the queue layout (region and file sizes, expand and
+- Module `mmap-region` renamed to `mmap-mapping`, packages `org.tools4j.mmap.region.*` to `org.tools4j.mmap.mapping.*`.
+- New queue file format: a meta file (`<name>_met.mmq`) stores the queue layout (region and file sizes, expand and
   roll flags), which applies to everyone opening the queue later.
 - The method `Queue.create(..)` was renamed to `Queue.open(..)`. Mappings and queues are opened with an `OpenMode`
   (`READ_ONLY`, `READ_ONLY_LAZY`, `READ_WRITE`, `CREATE`, `OPEN_OR_CREATE`, `RECREATE`) instead of an `AccessMode`.
@@ -154,9 +347,8 @@ and there is no migration, since 1.0 is considered a draft release that is not p
   runtimes are set through the async mapping and unmapping configurators.
 - The method `AsyncMappingConfigurator.mappingRuntimeUsing(..)` takes either an idle strategy or a thread factory;
   set both by chaining.
-- Entry iterators end once `hasNext()` returns false, like Java collection iterators; use
-  `IterableContext.continuous()` for iterators returning entries appended later. `IterableContext.reverse()` (a
-  toggle) is replaced by `backward()`.
+- Entry iterators end once `hasNext()` returns false, like Java collection iterators; use `IterableContext.continuous()`
+  for iterators returning entries appended later. `IterableContext.reverse()` (a toggle) is replaced by `backward()`.
 
 ### Added
 - Iteration modes `FORWARD` (default), `BACKWARD` and `CONTINUOUS`, set with `IterableContext.forward()`,

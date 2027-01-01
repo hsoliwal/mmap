@@ -44,12 +44,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static org.tools4j.mmap.core.internal.SystemProperties.booleanProperty;
+import static org.tools4j.mmap.core.internal.SystemProperties.durationNanosProperty;
 import static org.tools4j.mmap.core.internal.SystemProperties.enumProperty;
 import static org.tools4j.mmap.core.internal.SystemProperties.instanceProperty;
 import static org.tools4j.mmap.core.internal.SystemProperties.intProperty;
 import static org.tools4j.mmap.core.internal.SystemProperties.longProperty;
 import static org.tools4j.mmap.core.internal.SystemProperties.namedOrClassInstanceProperty;
-import static org.tools4j.mmap.core.internal.SystemProperties.supplierProperty;
 import static org.tools4j.mmap.mapping.impl.Constants.REGION_SIZE_GRANULARITY;
 
 /**
@@ -110,6 +110,18 @@ public enum MappingConfigurations {
      * interrupting other threads of the process, rare when data is accessed sequentially.
      */
     public static final int REGION_SIZE_DEFAULT = (int)Math.max(2*1024*1024, REGION_SIZE_GRANULARITY);
+    /**
+     * Name of the system property to override the overlap size chosen for a mapping configured with
+     * {@link MappingConfig#OVERLAP_SIZE_AUTO} anywhere but on {@code hugetlbfs}, where it is 0.
+     */
+    public static final String OVERLAP_SIZE_PROPERTY = "mmap.mapping.overlapSize";
+    /**
+     * The overlap size chosen for a mapping configured with {@link MappingConfig#OVERLAP_SIZE_AUTO} anywhere but on
+     * {@code hugetlbfs}, used if system property {@value #OVERLAP_SIZE_PROPERTY} is not set: 64 KB, a multiple of all
+     * common OS page sizes (4 KB, 16 KB and 64 KB). A configuration with a smaller region size must set a smaller
+     * overlap size.
+     */
+    public static final int OVERLAP_SIZE_DEFAULT = (int)Math.max(64*1024, REGION_SIZE_GRANULARITY);
     /** Name of the system property to override the default initial mapping pool size. */
     public static final String INITIAL_MAPPING_POOL_SIZE_PROPERTY = "mmap.mapping.initialMappingPoolSize";
     /**
@@ -164,14 +176,34 @@ public enum MappingConfigurations {
      * set.
      */
     public static final int AHEAD_MAPPING_CACHE_SIZE_DEFAULT = 0;
+    /**
+     * Name of the system property to override the default close timeout of ahead-mapping tasks, as a duration with
+     * unit {@code ns}, {@code us}, {@code ms} or {@code s}, for instance {@code 5s}.
+     */
+    public static final String MAPPING_CLOSE_TIMEOUT_PROPERTY = "mmap.mapping.async.mappingCloseTimeout";
+    /**
+     * The default close timeout of ahead-mapping tasks in nanoseconds, 5 seconds, used if system property
+     * {@value #MAPPING_CLOSE_TIMEOUT_PROPERTY} is not set.
+     */
+    public static final long MAPPING_CLOSE_TIMEOUT_DEFAULT = 5_000_000_000L;
     /** Name of the system property to override the default unmapping cache size. */
     public static final String UNMAPPING_CACHE_SIZE_PROPERTY = "mmap.mapping.async.unmappingCacheSize";
     /** The default unmapping cache size, used if system property {@value #UNMAPPING_CACHE_SIZE_PROPERTY} is not set. */
     public static final int UNMAPPING_CACHE_SIZE_DEFAULT = 32;
     /**
+     * Name of the system property to override the default close timeout of unmapping tasks, as a duration with unit
+     * {@code ns}, {@code us}, {@code ms} or {@code s}, for instance {@code 5s}.
+     */
+    public static final String UNMAPPING_CLOSE_TIMEOUT_PROPERTY = "mmap.mapping.async.unmappingCloseTimeout";
+    /**
+     * The default close timeout of unmapping tasks in nanoseconds, 5 seconds, used if system property
+     * {@value #UNMAPPING_CLOSE_TIMEOUT_PROPERTY} is not set.
+     */
+    public static final long UNMAPPING_CLOSE_TIMEOUT_DEFAULT = 5_000_000_000L;
+    /**
      * Name of the system property to override the idler of mapping runtimes created by default, with the name of an
-     * {@link IdleMode} such as {@code BUSY_SPIN} or {@code BACKOFF}, or the class name of an {@link Idler}
-     * or of a {@link Supplier} of idlers (with a public no-arg constructor).
+     * {@link IdleMode} such as {@code BUSY_SPIN} or {@code BACKOFF}, or the class name of an {@link Idler} (with a
+     * public no-arg constructor, instantiated once per property value).
      */
     public static final String MAPPING_RUNTIME_IDLER_PROPERTY = "mmap.mapping.async.mappingRuntimeIdler";
     /** The default idle mode of mapping runtimes, used if the idler property is not set. */
@@ -194,8 +226,8 @@ public enum MappingConfigurations {
     public static final SharingPolicy MAPPING_RUNTIME_SHARING_POLICY_DEFAULT = SharingPolicy.SHARED;
     /**
      * Name of the system property to override the idler of unmapping runtimes created by default, with the name of an
-     * {@link IdleMode} such as {@code BUSY_SPIN} or {@code BACKOFF}, or the class name of an {@link Idler}
-     * or of a {@link Supplier} of idlers (with a public no-arg constructor).
+     * {@link IdleMode} such as {@code BUSY_SPIN} or {@code BACKOFF}, or the class name of an {@link Idler} (with a
+     * public no-arg constructor, instantiated once per property value).
      */
     public static final String UNMAPPING_RUNTIME_IDLER_PROPERTY = "mmap.mapping.async.unmappingRuntimeIdler";
     /** The default idle mode of unmapping runtimes, used if the idler property is not set. */
@@ -240,6 +272,20 @@ public enum MappingConfigurations {
     public static final String FILE_INITIALISER_PROPERTY = "mmap.mapping.fileInitialiser";
     /** The default file initialiser {@link FileInitialiser#LAZY}, used if the file initialiser property is not set. */
     public static final String FILE_INITIALISER_DEFAULT = StandardFileInitialiser.LAZY.name();
+    /**
+     * Name of the system property selecting how the file initialiser {@link FileInitialiser#ZERO} fills new file
+     * space, with the name of a {@link ZeroFillMode}: {@code AUTO}, {@code FALLOCATE} or {@code WRITE}.
+     */
+    public static final String ZERO_FILL_PROPERTY = "mmap.mapping.zeroFill";
+    /** The default zero fill mode, used if the zero fill property is not set. */
+    public static final ZeroFillMode ZERO_FILL_DEFAULT = ZeroFillMode.AUTO;
+    /**
+     * Name of the system property selecting how mapping ahead pre-touches the pages of a region, with the name of a
+     * {@link PreTouchMode}: {@code AUTO}, {@code MADVISE} or {@code TOUCH}.
+     */
+    public static final String PRE_TOUCH_PROPERTY = "mmap.mapping.preTouch";
+    /** The default pre-touch mode, used if the pre-touch property is not set. */
+    public static final PreTouchMode PRE_TOUCH_DEFAULT = PreTouchMode.AUTO;
 
     private static final AtomicReference<PropertyInstance> LIFECYCLE_LISTENER_INSTANCE = new AtomicReference<>();
     private static final LifecycleListener LOG_INFO = LifecycleListener.conditional(MappingResources.INTERNAL,
@@ -249,6 +295,8 @@ public enum MappingConfigurations {
     private static final AtomicReference<PropertyInstance> FILE_INITIALISER_INSTANCE = new AtomicReference<>();
     private static final AtomicReference<PropertyInstance> MAPPING_RUNTIME_THREAD_FACTORY_INSTANCE =
             new AtomicReference<>();
+    private static final AtomicReference<PropertyInstance> MAPPING_RUNTIME_IDLER_INSTANCE = new AtomicReference<>();
+    private static final AtomicReference<PropertyInstance> UNMAPPING_RUNTIME_IDLER_INSTANCE = new AtomicReference<>();
     private static final String MAPPING_RUNTIME_THREAD_NAME_PREFIX = "mapper";
 
     /**
@@ -339,6 +387,29 @@ public enum MappingConfigurations {
     }
 
     /**
+     * Returns how the file initialiser {@link FileInitialiser#ZERO} fills new file space, read when a file mapper is
+     * created.
+     *
+     * @return the zero fill mode named by system property {@value #ZERO_FILL_PROPERTY} if set, and
+     *         {@link #ZERO_FILL_DEFAULT} otherwise
+     * @throws IllegalArgumentException if the system property value is not a {@link ZeroFillMode} constant name
+     */
+    public static ZeroFillMode defaultZeroFillMode() {
+        return enumProperty(ZERO_FILL_PROPERTY, ZeroFillMode.class, ZERO_FILL_DEFAULT);
+    }
+
+    /**
+     * Returns how mapping ahead pre-touches the pages of a region, read when a file mapper is created.
+     *
+     * @return the pre-touch mode named by system property {@value #PRE_TOUCH_PROPERTY} if set, and
+     *         {@link #PRE_TOUCH_DEFAULT} otherwise
+     * @throws IllegalArgumentException if the system property value is not a {@link PreTouchMode} constant name
+     */
+    public static PreTouchMode defaultPreTouchMode() {
+        return enumProperty(PRE_TOUCH_PROPERTY, PreTouchMode.class, PRE_TOUCH_DEFAULT);
+    }
+
+    /**
      * Returns the default region size.
      *
      * @return the value of system property {@value #REGION_SIZE_PROPERTY} if set, and {@link #REGION_SIZE_DEFAULT}
@@ -348,6 +419,20 @@ public enum MappingConfigurations {
      */
     public static int defaultRegionSize() {
         return intProperty(REGION_SIZE_PROPERTY, MappingValidations::validateRegionSize, REGION_SIZE_DEFAULT);
+    }
+
+    /**
+     * Returns the overlap size chosen for a mapping configured with {@link MappingConfig#OVERLAP_SIZE_AUTO} anywhere
+     * but on {@code hugetlbfs}, where it is 0; a configuration leaves the overlap size to AUTO unless set through
+     * {@link MappingConfigurator#overlapSize(int)}, see {@link MappingConfig#overlapSize()}.
+     *
+     * @return the value of system property {@value #OVERLAP_SIZE_PROPERTY} if set, and {@link #OVERLAP_SIZE_DEFAULT}
+     *         otherwise
+     * @throws IllegalArgumentException if the system property value is invalid
+     * @see MappingConfig#overlapSize()
+     */
+    public static int defaultOverlapSize() {
+        return intProperty(OVERLAP_SIZE_PROPERTY, MappingValidations::validateOverlapSize, OVERLAP_SIZE_DEFAULT);
     }
 
     /**
@@ -448,6 +533,32 @@ public enum MappingConfigurations {
     }
 
     /**
+     * Returns the default close timeout of ahead-mapping tasks.
+     *
+     * @return the close timeout in nanoseconds given by system property {@value #MAPPING_CLOSE_TIMEOUT_PROPERTY} if
+     *         set, and {@link #MAPPING_CLOSE_TIMEOUT_DEFAULT} otherwise
+     * @throws IllegalArgumentException if the system property value is invalid
+     * @see AsyncMappingConfig#closeTimeoutNanos()
+     */
+    public static long defaultMappingCloseTimeoutNanos() {
+        return durationNanosProperty(MAPPING_CLOSE_TIMEOUT_PROPERTY, MappingValidations::validateCloseTimeout,
+                MAPPING_CLOSE_TIMEOUT_DEFAULT);
+    }
+
+    /**
+     * Returns the default close timeout of unmapping tasks.
+     *
+     * @return the close timeout in nanoseconds given by system property {@value #UNMAPPING_CLOSE_TIMEOUT_PROPERTY} if
+     *         set, and {@link #UNMAPPING_CLOSE_TIMEOUT_DEFAULT} otherwise
+     * @throws IllegalArgumentException if the system property value is invalid
+     * @see AsyncUnmappingConfig#closeTimeoutNanos()
+     */
+    public static long defaultUnmappingCloseTimeoutNanos() {
+        return durationNanosProperty(UNMAPPING_CLOSE_TIMEOUT_PROPERTY, MappingValidations::validateCloseTimeout,
+                UNMAPPING_CLOSE_TIMEOUT_DEFAULT);
+    }
+
+    /**
      * Returns the default unmapping cache size.
      *
      * @return the value of system property {@value #UNMAPPING_CACHE_SIZE_PROPERTY} if set, and
@@ -460,35 +571,41 @@ public enum MappingConfigurations {
     }
 
     /**
-     * Returns the supplier of idlers for mapping runtimes created by default. Every invocation of the returned
-     * supplier provides an idler for one runtime thread, see {@link IdleMode#newIdler()}, unless a configured
-     * supplier returns shared instances.
+     * Returns the idler of mapping runtimes created by default, shared by all of them.
      *
-     * @return a supplier for the idle mode, idler class or supplier class given by system property
-     *         {@value #MAPPING_RUNTIME_IDLER_PROPERTY} if set, and {@link #MAPPING_RUNTIME_IDLER_DEFAULT} otherwise
+     * @return the idler of the idle mode or class given by system property {@value #MAPPING_RUNTIME_IDLER_PROPERTY}
+     *         if set, and of {@link #MAPPING_RUNTIME_IDLER_DEFAULT} otherwise
+     * @throws IllegalArgumentException if the idler class cannot be instantiated or is not an idler
      * @see org.tools4j.mmap.mapping.api.AsyncRuntimeInstances
      */
-    public static Supplier<? extends Idler> defaultMappingRuntimeIdlerSupplier() {
-        return idlerProperty(MAPPING_RUNTIME_IDLER_PROPERTY, MAPPING_RUNTIME_IDLER_DEFAULT);
+    public static Idler defaultMappingRuntimeIdler() {
+        return idlerProperty(MAPPING_RUNTIME_IDLER_PROPERTY, MAPPING_RUNTIME_IDLER_DEFAULT,
+                MAPPING_RUNTIME_IDLER_INSTANCE);
     }
 
     /**
-     * Returns the supplier of idlers for unmapping runtimes created by default. Every invocation of the returned
-     * supplier provides an idler for one runtime thread, see {@link IdleMode#newIdler()}, unless a configured
-     * supplier returns shared instances.
+     * Returns the idler of unmapping runtimes created by default, shared by all of them.
      *
-     * @return a supplier for the idle mode, idler class or supplier class given by system property
-     *         {@value #UNMAPPING_RUNTIME_IDLER_PROPERTY} if set, and {@link #UNMAPPING_RUNTIME_IDLER_DEFAULT} otherwise
+     * @return the idler of the idle mode or class given by system property {@value #UNMAPPING_RUNTIME_IDLER_PROPERTY}
+     *         if set, and of {@link #UNMAPPING_RUNTIME_IDLER_DEFAULT} otherwise
+     * @throws IllegalArgumentException if the idler class cannot be instantiated or is not an idler
      * @see org.tools4j.mmap.mapping.api.AsyncRuntimeInstances
      */
-    public static Supplier<? extends Idler> defaultUnmappingRuntimeIdlerSupplier() {
-        return idlerProperty(UNMAPPING_RUNTIME_IDLER_PROPERTY, UNMAPPING_RUNTIME_IDLER_DEFAULT);
+    public static Idler defaultUnmappingRuntimeIdler() {
+        return idlerProperty(UNMAPPING_RUNTIME_IDLER_PROPERTY, UNMAPPING_RUNTIME_IDLER_DEFAULT,
+                UNMAPPING_RUNTIME_IDLER_INSTANCE);
     }
 
-    private static Supplier<? extends Idler> idlerProperty(final String propertyName, final IdleMode defaultMode) {
-        final String propVal = System.getProperty(propertyName);
-        final IdleMode mode = propVal == null ? defaultMode : IdleMode.forName(propVal);
-        return mode != null ? mode::newIdler : supplierProperty(propertyName, Idler.class, defaultMode::newIdler);
+    private static Idler idlerProperty(final String propertyName,
+                                       final IdleMode defaultMode,
+                                       final AtomicReference<PropertyInstance> instance) {
+        return namedOrClassInstanceProperty(propertyName, Idler.class, defaultMode.name(),
+                MappingConfigurations::idlerForName, instance);
+    }
+
+    private static Idler idlerForName(final String name) {
+        final IdleMode mode = IdleMode.forName(name);
+        return mode != null ? mode.idler() : null;
     }
 
     /**

@@ -29,13 +29,21 @@ import org.tools4j.mmap.core.base.LifecycleListener;
 import org.tools4j.mmap.mapping.config.MappingStrategyConfig;
 import org.tools4j.mmap.queue.config.AppenderConfig;
 import org.tools4j.mmap.queue.config.IndexReaderConfig;
+import org.tools4j.mmap.queue.config.ChecksumMode;
+import org.tools4j.mmap.queue.config.DurabilityConfig;
 import org.tools4j.mmap.queue.config.MappingStrategy;
 import org.tools4j.mmap.queue.config.QueueConfig;
 import org.tools4j.mmap.queue.config.QueueConfigurations;
+import org.tools4j.mmap.queue.config.RecoveryMode;
 import org.tools4j.mmap.queue.config.QueueConfigurator;
+import org.tools4j.mmap.queue.config.QueueLayoutConfig;
 import org.tools4j.mmap.queue.config.ReaderConfig;
+import org.tools4j.mmap.queue.config.SyncMode;
+
+import java.io.File;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -64,12 +72,14 @@ class QueueConfiguratorTest {
     /** Every value differs from the system defaults, and header from payload values */
     private static QueueConfig customDefaults() {
         return new QueueConfigImpl(5, FILE_SIZE, 2 * FILE_SIZE, 4 * FILE_SIZE, 8 * FILE_SIZE,
-                REGION_SIZE, 2 * REGION_SIZE, true, false, false, true,
-                new AppenderConfigImpl(STRATEGY_A, STRATEGY_B, 11, 12, 1, 2, true, true),
-                new ReaderConfigImpl(STRATEGY_A, STRATEGY_B, 21, 22),
-                new ReaderConfigImpl(STRATEGY_B, STRATEGY_A, 31, 32),
-                new ReaderConfigImpl(STRATEGY_A, STRATEGY_A, 41, 42),
+                REGION_SIZE, 2 * REGION_SIZE, 4096, true, false, false, true, SyncMode.OFF, ChecksumMode.ON,
+                new AppenderConfigImpl(0, STRATEGY_A, STRATEGY_B, 11, 12, 1, 2, true, true),
+                new ReaderConfigImpl(false, STRATEGY_A, STRATEGY_B, 21, 22),
+                new ReaderConfigImpl(false, STRATEGY_B, STRATEGY_A, 31, 32),
+                new ReaderConfigImpl(false, STRATEGY_A, STRATEGY_A, 41, 42),
                 new IndexReaderConfigImpl(STRATEGY_B, 51),
+                new DurabilityConfigImpl(61, DurabilityConfiguratorTest.RUNTIME_A, 63, 64, 62,
+                        RecoveryMode.AUTO_TRUNCATE_AT_FIRST_INVALID),
                 LIFECYCLE_LISTENER, ERROR_LISTENER);
     }
 
@@ -81,10 +91,13 @@ class QueueConfiguratorTest {
         assertEquals(expected.maxPayloadFileSize(), actual.maxPayloadFileSize(), "maxPayloadFileSize");
         assertEquals(expected.headerRegionSize(), actual.headerRegionSize(), "headerRegionSize");
         assertEquals(expected.payloadRegionSize(), actual.payloadRegionSize(), "payloadRegionSize");
+        assertEquals(expected.payloadOverlapSize(), actual.payloadOverlapSize(), "payloadOverlapSize");
         assertEquals(expected.expandHeaderFile(), actual.expandHeaderFile(), "expandHeaderFile");
         assertEquals(expected.expandPayloadFiles(), actual.expandPayloadFiles(), "expandPayloadFiles");
         assertEquals(expected.rollHeaderFile(), actual.rollHeaderFile(), "rollHeaderFile");
         assertEquals(expected.rollPayloadFiles(), actual.rollPayloadFiles(), "rollPayloadFiles");
+        assertEquals(expected.syncMode(), actual.syncMode(), "syncMode");
+        assertEquals(expected.checksumMode(), actual.checksumMode(), "checksumMode");
         assertEquals(expected.appenderConfig().toImmutableAppenderConfig(),
                 actual.appenderConfig().toImmutableAppenderConfig(), "appenderConfig");
         assertEquals(expected.pollerConfig().toImmutableReaderConfig(),
@@ -95,6 +108,8 @@ class QueueConfiguratorTest {
                 actual.entryIteratorConfig().toImmutableReaderConfig(), "entryIteratorConfig");
         assertEquals(expected.indexReaderConfig().toImmutableIndexReaderConfig(),
                 actual.indexReaderConfig().toImmutableIndexReaderConfig(), "indexReaderConfig");
+        assertEquals(expected.durabilityConfig().toImmutableDurabilityConfig(),
+                actual.durabilityConfig().toImmutableDurabilityConfig(), "durabilityConfig");
         assertSame(expected.lifecycleListener(), actual.lifecycleListener(), "lifecycleListener");
         assertSame(expected.errorListener(), actual.errorListener(), "errorListener");
     }
@@ -109,15 +124,19 @@ class QueueConfiguratorTest {
         assertEquals(QueueConfigurations.defaultMaxPayloadFileSize(), config.maxPayloadFileSize());
         assertEquals(QueueConfigurations.defaultHeaderRegionSize(), config.headerRegionSize());
         assertEquals(QueueConfigurations.defaultPayloadRegionSize(), config.payloadRegionSize());
+        assertEquals(QueueLayoutConfig.PAYLOAD_OVERLAP_SIZE_AUTO, config.payloadOverlapSize());
         assertEquals(QueueConfigurations.defaultExpandHeaderFile(), config.expandHeaderFile());
         assertEquals(QueueConfigurations.defaultExpandPayloadFiles(), config.expandPayloadFiles());
         assertEquals(QueueConfigurations.defaultRollHeaderFile(), config.rollHeaderFile());
         assertEquals(QueueConfigurations.defaultRollPayloadFiles(), config.rollPayloadFiles());
+        assertEquals(QueueConfigurations.defaultSyncMode(), config.syncMode());
+        assertEquals(QueueConfigurations.defaultChecksumMode(), config.checksumMode());
         assertSame(APPENDER_CONFIG_DEFAULTS, config.appenderConfig());
         assertSame(POLLER_CONFIG_DEFAULTS, config.pollerConfig());
         assertSame(ENTRY_READER_CONFIG_DEFAULTS, config.entryReaderConfig());
         assertSame(ENTRY_ITERATOR_CONFIG_DEFAULTS, config.entryIteratorConfig());
         assertSame(INDEX_READER_CONFIG_DEFAULTS, config.indexReaderConfig());
+        assertSame(DurabilityConfigDefaults.DURABILITY_CONFIG_DEFAULTS, config.durabilityConfig());
 
         assertQueueConfig(QUEUE_CONFIG_DEFAULTS, config);
         assertQueueConfig(QUEUE_CONFIG_DEFAULTS, QUEUE_CONFIG_DEFAULTS.toImmutableQueueConfig());
@@ -133,11 +152,14 @@ class QueueConfiguratorTest {
 
     @Test
     void explicitValuesOverrideDefaultsUntilReset() {
-        final AppenderConfig appenderConfig = new AppenderConfigImpl(STRATEGY_B, STRATEGY_B, 13, 14, 3, 4, false, true);
-        final ReaderConfig pollerConfig = new ReaderConfigImpl(STRATEGY_B, STRATEGY_B, 23, 24);
-        final ReaderConfig entryReaderConfig = new ReaderConfigImpl(STRATEGY_A, STRATEGY_B, 33, 34);
-        final ReaderConfig entryIteratorConfig = new ReaderConfigImpl(STRATEGY_B, STRATEGY_A, 43, 44);
+        final AppenderConfig appenderConfig = new AppenderConfigImpl(0, STRATEGY_B, STRATEGY_B, 13, 14, 3, 4, false,
+                true);
+        final ReaderConfig pollerConfig = new ReaderConfigImpl(false, STRATEGY_B, STRATEGY_B, 23, 24);
+        final ReaderConfig entryReaderConfig = new ReaderConfigImpl(false, STRATEGY_A, STRATEGY_B, 33, 34);
+        final ReaderConfig entryIteratorConfig = new ReaderConfigImpl(false, STRATEGY_B, STRATEGY_A, 43, 44);
         final IndexReaderConfig indexReaderConfig = new IndexReaderConfigImpl(STRATEGY_A, 53);
+        final DurabilityConfig durabilityConfig = new DurabilityConfigImpl(63, DurabilityConfiguratorTest.RUNTIME_B, 65,
+                66, 64, RecoveryMode.AUTO_TRUNCATE_TO_DURABLE);
         final QueueConfigurator config = QueueConfig.configure(customDefaults())
                 .maxAppenders(7)
                 .minHeaderFileSize(0)
@@ -146,23 +168,66 @@ class QueueConfiguratorTest {
                 .maxPayloadFileSize(2 * FILE_SIZE)
                 .headerRegionSize(4 * REGION_SIZE)
                 .payloadRegionSize(8 * REGION_SIZE)
+                .payloadOverlapSize(8192)
                 .expandHeaderFile(false)
                 .expandPayloadFiles(true)
                 .rollHeaderFile(true)
                 .rollPayloadFiles(false)
+                .syncMode(SyncMode.ON)
+                .checksumMode(ChecksumMode.OFF)
                 .appenderConfig(appenderConfig)
                 .pollerConfig(pollerConfig)
                 .entryReaderConfig(entryReaderConfig)
                 .entryIteratorConfig(entryIteratorConfig)
                 .indexReaderConfig(indexReaderConfig)
+                .durabilityConfig(durabilityConfig)
                 .lifecycleListener(LifecycleListener.NO_OP)
                 .errorListener(ErrorListener.NO_OP);
         assertQueueConfig(new QueueConfigImpl(7, 0, FILE_SIZE, 0, 2 * FILE_SIZE,
-                4 * REGION_SIZE, 8 * REGION_SIZE, false, true, true, false,
+                4 * REGION_SIZE, 8 * REGION_SIZE, 8192, false, true, true, false, SyncMode.ON, ChecksumMode.OFF,
                 appenderConfig, pollerConfig, entryReaderConfig, entryIteratorConfig, indexReaderConfig,
-                LifecycleListener.NO_OP, ErrorListener.NO_OP), config);
+                durabilityConfig, LifecycleListener.NO_OP, ErrorListener.NO_OP), config);
         config.reset();
         assertQueueConfig(customDefaults(), config);
+    }
+
+    @Test
+    void payloadOverlapSizeSetToAutoOverridesDefaultsSettingOne() {
+        final QueueConfig defaults = QueueConfig.configure().payloadOverlapSize(8192);
+        assertEquals(8192, QueueConfig.configure(defaults).payloadOverlapSize(), "unset: from the defaults");
+        assertEquals(QueueLayoutConfig.PAYLOAD_OVERLAP_SIZE_AUTO, QueueConfig.configure(defaults)
+                .payloadOverlapSize(QueueLayoutConfig.PAYLOAD_OVERLAP_SIZE_AUTO).payloadOverlapSize());
+        assertEquals(QueueLayoutConfig.PAYLOAD_OVERLAP_SIZE_AUTO, QueueConfig.configure(defaults)
+                .payloadOverlapSize(QueueLayoutConfig.PAYLOAD_OVERLAP_SIZE_AUTO).toImmutableQueueConfig()
+                .payloadOverlapSize());
+        assertEquals(8192, QueueConfig.configure(defaults).payloadOverlapSize(4096).reset().payloadOverlapSize(),
+                "reset: from the defaults again");
+    }
+
+    @Test
+    void unsetPayloadOverlapSizeIsAutoWhateverThePayloadRegionSize() {
+        final QueueConfigurator config = QueueConfig.configure();
+        assertEquals(QueueLayoutConfig.PAYLOAD_OVERLAP_SIZE_AUTO,
+                config.payloadRegionSize(REGION_SIZE).payloadOverlapSize());
+        assertEquals(QueueLayoutConfig.PAYLOAD_OVERLAP_SIZE_AUTO, config.toImmutableQueueConfig().payloadOverlapSize());
+        assertEquals(4096, config.payloadOverlapSize(4096).payloadRegionSize(REGION_SIZE).payloadOverlapSize());
+        assertEquals(2 * REGION_SIZE, config.payloadOverlapSize(2 * REGION_SIZE).payloadOverlapSize(),
+                "not limited to the payload region size, opening the queue fails");
+        assertEquals(QueueLayoutConfig.PAYLOAD_OVERLAP_SIZE_AUTO,
+                config.payloadOverlapSize(QueueLayoutConfig.PAYLOAD_OVERLAP_SIZE_AUTO).payloadOverlapSize());
+        assertThrows(IllegalArgumentException.class, () -> config.payloadOverlapSize(-2));
+        assertThrows(IllegalArgumentException.class, () -> config.payloadOverlapSize(-3));
+        assertThrows(IllegalArgumentException.class, () -> config.payloadOverlapSize(1000));
+    }
+
+    @Test
+    void payloadOverlapSizeExceedingPayloadRegionSizeIsRejectedByLayout() {
+        final QueueConfig config = QueueConfig.configure()
+                .payloadRegionSize(REGION_SIZE)
+                .payloadOverlapSize(2 * REGION_SIZE)
+                .toImmutableQueueConfig();
+        assertThrows(IllegalArgumentException.class, () -> QueueLayoutConfigImpl.of(config,
+                new File(System.getProperty("java.io.tmpdir"))));
     }
 
     @Test
@@ -176,6 +241,8 @@ class QueueConfiguratorTest {
         assertThrows(IllegalArgumentException.class, () -> config.maxPayloadFileSize(3 * REGION_SIZE_GRANULARITY));
         assertThrows(IllegalArgumentException.class, () -> config.headerRegionSize(0));
         assertThrows(IllegalArgumentException.class, () -> config.payloadRegionSize(REGION_SIZE + 1));
+        assertThrows(IllegalArgumentException.class, () -> config.payloadOverlapSize(-4096));
+        assertThrows(IllegalArgumentException.class, () -> config.payloadOverlapSize(4096 + 8));
         assertThrows(NullPointerException.class, () -> config.appenderConfig((AppenderConfig) null));
         assertThrows(NullPointerException.class, () -> config.pollerConfig((ReaderConfig) null));
         assertThrows(NullPointerException.class, () -> config.entryReaderConfig((ReaderConfig) null));
@@ -195,13 +262,13 @@ class QueueConfiguratorTest {
                 .maxOpenPayloadFiles(62)
                 .headerFilesToCreateAhead(3)
                 .payloadFilesToCreateAhead(4);
-        assertEquals(new AppenderConfigImpl(STRATEGY_A, STRATEGY_B, 61, 62, 3, 4, true, true),
+        assertEquals(new AppenderConfigImpl(0, STRATEGY_A, STRATEGY_B, 61, 62, 3, 4, true, true),
                 config.appenderConfig().toImmutableAppenderConfig());
-        assertEquals(new ReaderConfigImpl(STRATEGY_A, STRATEGY_B, 61, 62),
+        assertEquals(new ReaderConfigImpl(false, STRATEGY_A, STRATEGY_B, 61, 62),
                 config.pollerConfig().toImmutableReaderConfig());
-        assertEquals(new ReaderConfigImpl(STRATEGY_B, STRATEGY_A, 61, 62),
+        assertEquals(new ReaderConfigImpl(false, STRATEGY_B, STRATEGY_A, 61, 62),
                 config.entryReaderConfig().toImmutableReaderConfig());
-        assertEquals(new ReaderConfigImpl(STRATEGY_A, STRATEGY_A, 61, 62),
+        assertEquals(new ReaderConfigImpl(false, STRATEGY_A, STRATEGY_A, 61, 62),
                 config.entryIteratorConfig().toImmutableReaderConfig());
         assertEquals(new IndexReaderConfigImpl(STRATEGY_B, 61),
                 config.indexReaderConfig().toImmutableIndexReaderConfig());
@@ -213,27 +280,33 @@ class QueueConfiguratorTest {
         final MappingStrategyConfig async = MappingStrategyConfig.getDefaultAsyncMapAhead();
         final QueueConfigurator config = QueueConfig.configure(customDefaults())
                 .mappingStrategy(MappingStrategy.SyncMappingStrategy);
-        assertEquals(new AppenderConfigImpl(sync, sync, 11, 12, 1, 2, true, true),
+        assertEquals(new AppenderConfigImpl(0, sync, sync, 11, 12, 1, 2, true, true),
                 config.appenderConfig().toImmutableAppenderConfig());
-        assertEquals(new ReaderConfigImpl(sync, sync, 21, 22), config.pollerConfig().toImmutableReaderConfig());
-        assertEquals(new ReaderConfigImpl(sync, sync, 31, 32), config.entryReaderConfig().toImmutableReaderConfig());
-        assertEquals(new ReaderConfigImpl(sync, sync, 41, 42), config.entryIteratorConfig().toImmutableReaderConfig());
+        assertEquals(new ReaderConfigImpl(false, sync, sync, 21, 22), config.pollerConfig().toImmutableReaderConfig());
+        assertEquals(new ReaderConfigImpl(false, sync, sync, 31, 32),
+                config.entryReaderConfig().toImmutableReaderConfig());
+        assertEquals(new ReaderConfigImpl(false, sync, sync, 41, 42),
+                config.entryIteratorConfig().toImmutableReaderConfig());
         assertEquals(new IndexReaderConfigImpl(sync, 51), config.indexReaderConfig().toImmutableIndexReaderConfig());
 
         config.headerMappingStrategy(MappingStrategy.AsyncMapAheadStrategy);
-        assertEquals(new AppenderConfigImpl(async, sync, 11, 12, 1, 2, true, true),
+        assertEquals(new AppenderConfigImpl(0, async, sync, 11, 12, 1, 2, true, true),
                 config.appenderConfig().toImmutableAppenderConfig());
-        assertEquals(new ReaderConfigImpl(async, sync, 21, 22), config.pollerConfig().toImmutableReaderConfig());
-        assertEquals(new ReaderConfigImpl(async, sync, 31, 32), config.entryReaderConfig().toImmutableReaderConfig());
-        assertEquals(new ReaderConfigImpl(async, sync, 41, 42), config.entryIteratorConfig().toImmutableReaderConfig());
+        assertEquals(new ReaderConfigImpl(false, async, sync, 21, 22), config.pollerConfig().toImmutableReaderConfig());
+        assertEquals(new ReaderConfigImpl(false, async, sync, 31, 32),
+                config.entryReaderConfig().toImmutableReaderConfig());
+        assertEquals(new ReaderConfigImpl(false, async, sync, 41, 42),
+                config.entryIteratorConfig().toImmutableReaderConfig());
         assertEquals(new IndexReaderConfigImpl(async, 51), config.indexReaderConfig().toImmutableIndexReaderConfig());
 
         config.payloadMappingStrategy(MappingStrategy.AsyncMapAheadStrategy);
-        assertEquals(new AppenderConfigImpl(async, async, 11, 12, 1, 2, true, true),
+        assertEquals(new AppenderConfigImpl(0, async, async, 11, 12, 1, 2, true, true),
                 config.appenderConfig().toImmutableAppenderConfig());
-        assertEquals(new ReaderConfigImpl(async, async, 21, 22), config.pollerConfig().toImmutableReaderConfig());
-        assertEquals(new ReaderConfigImpl(async, async, 31, 32), config.entryReaderConfig().toImmutableReaderConfig());
-        assertEquals(new ReaderConfigImpl(async, async, 41, 42),
+        assertEquals(new ReaderConfigImpl(false, async, async, 21, 22),
+                config.pollerConfig().toImmutableReaderConfig());
+        assertEquals(new ReaderConfigImpl(false, async, async, 31, 32),
+                config.entryReaderConfig().toImmutableReaderConfig());
+        assertEquals(new ReaderConfigImpl(false, async, async, 41, 42),
                 config.entryIteratorConfig().toImmutableReaderConfig());
         assertEquals(new IndexReaderConfigImpl(async, 51), config.indexReaderConfig().toImmutableIndexReaderConfig());
     }
@@ -324,7 +397,7 @@ class QueueConfiguratorTest {
         config.maxAppenders(9).headerRegionSize(8 * REGION_SIZE).rollHeaderFile(true).maxOpenHeaderFiles(71);
         assertEquals(5, immutable.maxAppenders());
         assertEquals(REGION_SIZE, immutable.headerRegionSize());
-        assertEquals(false, immutable.rollHeaderFile());
+        assertFalse(immutable.rollHeaderFile());
         assertEquals(61, immutable.appenderConfig().maxOpenHeaderFiles());
         assertEquals(61, immutable.indexReaderConfig().maxOpenHeaderFiles());
     }

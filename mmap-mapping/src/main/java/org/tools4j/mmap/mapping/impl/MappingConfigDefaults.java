@@ -68,6 +68,11 @@ public enum MappingConfigDefaults implements MappingConfig {
     }
 
     @Override
+    public int overlapSize() {
+        return OVERLAP_SIZE_AUTO;
+    }
+
+    @Override
     public boolean expandFile() {
         return defaultExpandFile();
     }

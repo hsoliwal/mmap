@@ -28,10 +28,11 @@ import org.tools4j.mmap.core.base.ErrorListener;
 import org.tools4j.mmap.core.base.LifecycleListener;
 import org.tools4j.mmap.core.buffer.MemoryBuffer;
 import org.tools4j.mmap.core.internal.Closeables;
-import org.tools4j.mmap.mapping.api.ElasticMapping;
+import org.tools4j.mmap.mapping.api.DynamicMapping;
 import org.tools4j.mmap.queue.api.EntryHandler;
 import org.tools4j.mmap.queue.api.Index;
 import org.tools4j.mmap.queue.api.Poller;
+import org.tools4j.mmap.queue.api.SyncState;
 
 import static java.util.Objects.requireNonNull;
 import static org.tools4j.mmap.queue.impl.Exceptions.invalidIndexException;
@@ -43,20 +44,27 @@ final class PollerImpl implements Poller, Describable {
     private final String queueName;
     private final ReaderMappings mappings;
     private final Runnable onClose;
+    private final DurableLimit durableLimit;
     private final LifecycleListener lifecycleListener;
     private final ErrorListener errorListener;
     private long nextIndex;
     private long currentIndex;
     private long currentHeader;
-    private int errorState = PENDING_OPEN;
+    /** True once the header has been mapped, distinguishing PENDING_NEXT from PENDING_OPEN */
+    private boolean opened;
+    /** Written by close() only, so that a poll racing a close from another thread cannot reopen the poller */
+    private boolean closed;
+    private final EntryHeaderFlyweight entryHeader = new EntryHeaderFlyweight();
 
     PollerImpl(final String queueName, final ReaderMappings mappings, final Runnable onClose,
+               final DurableLimit durableLimit,
                final LifecycleListener lifecycleListener,
                final ErrorListener errorListener) {
         try {
             this.queueName = requireNonNull(queueName);
             this.mappings = requireNonNull(mappings);
             this.onClose = requireNonNull(onClose);
+            this.durableLimit = requireNonNull(durableLimit);
             this.lifecycleListener = requireNonNull(lifecycleListener);
             this.errorListener = requireNonNull(errorListener);
             this.nextIndex = Index.FIRST;
@@ -110,18 +118,18 @@ final class PollerImpl implements Poller, Describable {
     public int poll(final EntryHandler entryHandler) {
         requireNonNull(entryHandler);
         int result = UNKNOWN_ERROR;
-        final long index;
+        final EntryHeaderFlyweight header;
         final long moveNext;
         try {
             result = moveHeaderToNext();
             if (result != ENTRY_POLLED) {
                 return result;
             }
-            index = currentIndex;
-            final MemoryBuffer buffer = payloadBuffer();
-            final int length = buffer.getInt(0);
+            header = entryHeader;
+            header.wrap(payloadBuffer(), currentIndex, mappings.checksums());
+            final int length = header.length();
             result = HANDLER_ERROR;
-            moveNext = entryHandler.onEntry(index, buffer, Integer.BYTES, length);
+            moveNext = entryHandler.onEntry(header, header.buffer(), EntryHeaderFlyweight.OFFSET_PAYLOAD, length);
         } catch (final Exception e) {
             if (result == HANDLER_ERROR) {
                 errorListener.onError(this, "Unexpected exception thrown by entry handler", e);
@@ -131,7 +139,7 @@ final class PollerImpl implements Poller, Describable {
                 return UNKNOWN_ERROR;
             }
         }
-        nextIndex = nextIndex(index, moveNext);
+        nextIndex = nextIndex(header.index(), moveNext);
         return ENTRY_POLLED;
     }
 
@@ -139,8 +147,8 @@ final class PollerImpl implements Poller, Describable {
         final long header = currentHeader;
         final int appenderId = Headers.appenderId(header);
         final long payloadPosition = Headers.payloadPosition(header);
-        final ElasticMapping mapping = mappings.payload(appenderId);
-        if (mapping.moveTo(payloadPosition)) {
+        final DynamicMapping mapping = mappings.payload(appenderId);
+        if (mapping.moveTo(payloadPosition, DynamicMapping.STRETCH_LENGTH)) {
             return mapping.buffer();
         }
         throw payloadMoveException(this, appenderId, payloadPosition);
@@ -162,23 +170,21 @@ final class PollerImpl implements Poller, Describable {
     }
 
     private int moveTo(final long curIndex, final int inc) {
-        final int error = errorState;
-        if (error == CLOSED) {
+        if (closed) {
             return CLOSED;
         }
         final long index = curIndex + inc;
         final long position = Headers.headerPositionForIndex(index);
-        final ElasticMapping headerMapping = mappings.header();
-        if (headerMapping == null || !headerMapping.moveTo(position)) {
-            return error;
+        final DynamicMapping headerMapping = mappings.header();
+        if (headerMapping == null || !headerMapping.moveTo(position, Headers.HEADER_LENGTH)) {
+            return opened ? PENDING_NEXT : mappings.recoveryPending() ? PENDING_RECOVERY : PENDING_OPEN;
         }
-        if (error == PENDING_OPEN) {
-            errorState = PENDING_NEXT;
-        }
-        final long header = headerMapping.buffer().getLongAcquire(0);
+        opened = true;
+        final long header = durableLimit.covers(index) ? headerMapping.buffer().getLongAcquire(0) : NULL_HEADER;
         if (header == NULL_HEADER) {
             final long next = nextIndex;
             if (next > Index.MAX && inc > 0) {
+                //noinspection ConstantValue
                 assert next == Index.LAST || next == Index.END : "invalid special index";
                 if (index > 0 && next == Index.LAST) {
                     nextIndex = index - 1;
@@ -194,8 +200,25 @@ final class PollerImpl implements Poller, Describable {
     }
 
     @Override
+    public boolean durableOnly() {
+        return durableLimit.durableOnly();
+    }
+
+    @Override
+    public long durableIndex() {
+        checkNotClosed();
+        return durableLimit.durability().durableIndex();
+    }
+
+    @Override
+    public SyncState syncState() {
+        checkNotClosed();
+        return durableLimit.durability().syncState();
+    }
+
+    @Override
     public boolean isClosed() {
-        return errorState == CLOSED;
+        return closed;
     }
 
     private void checkNotClosed() {
@@ -207,7 +230,7 @@ final class PollerImpl implements Poller, Describable {
     @Override
     public void close() {
         if (!isClosed()) {
-            errorState = CLOSED;
+            closed = true;
             nextIndex = Index.FIRST;
             currentIndex = Index.NULL;
             currentHeader = NULL_HEADER;

@@ -26,9 +26,12 @@ package org.tools4j.mmap.queue.impl;
 import org.tools4j.mmap.core.base.ErrorListener;
 import org.tools4j.mmap.core.base.LifecycleListener;
 import org.tools4j.mmap.queue.config.AppenderConfig;
+import org.tools4j.mmap.queue.config.ChecksumMode;
+import org.tools4j.mmap.queue.config.DurabilityConfig;
 import org.tools4j.mmap.queue.config.IndexReaderConfig;
 import org.tools4j.mmap.queue.config.QueueConfig;
 import org.tools4j.mmap.queue.config.ReaderConfig;
+import org.tools4j.mmap.queue.config.SyncMode;
 
 import static java.util.Objects.requireNonNull;
 import static org.tools4j.mmap.queue.impl.QueueConfigDefaults.QUEUE_CONFIG_DEFAULTS;
@@ -41,15 +44,19 @@ public class QueueConfigImpl implements QueueConfig {
     private final long maxPayloadFileSize;
     private final int headerRegionSize;
     private final int payloadRegionSize;
+    private final int payloadOverlapSize;
     private final boolean expandHeaderFile;
     private final boolean expandPayloadFiles;
     private final boolean rollHeaderFile;
     private final boolean rollPayloadFiles;
+    private final SyncMode syncMode;
+    private final ChecksumMode checksumMode;
     private final AppenderConfig appenderConfig;
     private final ReaderConfig pollerConfig;
     private final ReaderConfig entryReaderConfig;
     private final ReaderConfig entryIteratorConfig;
     private final IndexReaderConfig indexReaderConfig;
+    private final DurabilityConfig durabilityConfig;
     private final LifecycleListener lifecycleListener;
     private final ErrorListener errorListener;
 
@@ -65,15 +72,19 @@ public class QueueConfigImpl implements QueueConfig {
                 queueConfig.maxPayloadFileSize(),
                 queueConfig.headerRegionSize(),
                 queueConfig.payloadRegionSize(),
+                queueConfig.payloadOverlapSize(),
                 queueConfig.expandHeaderFile(),
                 queueConfig.expandPayloadFiles(),
                 queueConfig.rollHeaderFile(),
                 queueConfig.rollPayloadFiles(),
+                queueConfig.syncMode(),
+                queueConfig.checksumMode(),
                 queueConfig.appenderConfig(),
                 queueConfig.pollerConfig(),
                 queueConfig.entryReaderConfig(),
                 queueConfig.entryIteratorConfig(),
                 queueConfig.indexReaderConfig(),
+                queueConfig.durabilityConfig(),
                 queueConfig.lifecycleListener(),
                 queueConfig.errorListener());
     }
@@ -85,15 +96,19 @@ public class QueueConfigImpl implements QueueConfig {
                            final long maxPayloadFileSize,
                            final int headerRegionSize,
                            final int payloadRegionSize,
+                           final int payloadOverlapSize,
                            final boolean expandHeaderFile,
                            final boolean expandPayloadFiles,
                            final boolean rollHeaderFile,
                            final boolean rollPayloadFiles,
+                           final SyncMode syncMode,
+                           final ChecksumMode checksumMode,
                            final AppenderConfig appenderConfig,
                            final ReaderConfig pollerConfig,
                            final ReaderConfig entryReaderConfig,
                            final ReaderConfig entryIteratorConfig,
                            final IndexReaderConfig indexReaderConfig,
+                           final DurabilityConfig durabilityConfig,
                            final LifecycleListener lifecycleListener,
                            final ErrorListener errorListener) {
         this.maxAppenders = maxAppenders;
@@ -103,15 +118,19 @@ public class QueueConfigImpl implements QueueConfig {
         this.maxPayloadFileSize = maxPayloadFileSize;
         this.headerRegionSize = headerRegionSize;
         this.payloadRegionSize = payloadRegionSize;
+        this.payloadOverlapSize = payloadOverlapSize;
         this.expandHeaderFile = expandHeaderFile;
         this.expandPayloadFiles = expandPayloadFiles;
         this.rollHeaderFile = rollHeaderFile;
         this.rollPayloadFiles = rollPayloadFiles;
+        this.syncMode = requireNonNull(syncMode);
+        this.checksumMode = requireNonNull(checksumMode);
         this.appenderConfig = appenderConfig.toImmutableAppenderConfig();
         this.pollerConfig = pollerConfig.toImmutableReaderConfig();
         this.entryReaderConfig = entryReaderConfig.toImmutableReaderConfig();
         this.entryIteratorConfig = entryIteratorConfig.toImmutableReaderConfig();
         this.indexReaderConfig = indexReaderConfig.toImmutableIndexReaderConfig();
+        this.durabilityConfig = durabilityConfig.toImmutableDurabilityConfig();
         this.lifecycleListener = requireNonNull(lifecycleListener);
         this.errorListener = requireNonNull(errorListener);
     }
@@ -152,6 +171,11 @@ public class QueueConfigImpl implements QueueConfig {
     }
 
     @Override
+    public int payloadOverlapSize() {
+        return payloadOverlapSize;
+    }
+
+    @Override
     public boolean expandHeaderFile() {
         return expandHeaderFile;
     }
@@ -169,6 +193,16 @@ public class QueueConfigImpl implements QueueConfig {
     @Override
     public boolean rollPayloadFiles() {
         return rollPayloadFiles;
+    }
+
+    @Override
+    public SyncMode syncMode() {
+        return syncMode;
+    }
+
+    @Override
+    public ChecksumMode checksumMode() {
+        return checksumMode;
     }
 
     @Override
@@ -197,6 +231,11 @@ public class QueueConfigImpl implements QueueConfig {
     }
 
     @Override
+    public DurabilityConfig durabilityConfig() {
+        return durabilityConfig;
+    }
+
+    @Override
     public LifecycleListener lifecycleListener() {
         return lifecycleListener;
     }
@@ -221,15 +260,19 @@ public class QueueConfigImpl implements QueueConfig {
                 "|maxPayloadFileSize=" + maxPayloadFileSize +
                 "|headerRegionSize=" + headerRegionSize +
                 "|payloadRegionSize=" + payloadRegionSize +
+                "|payloadOverlapSize=" + payloadOverlapSize +
                 "|expandHeaderFile=" + expandHeaderFile +
                 "|expandPayloadFiles=" + expandPayloadFiles +
                 "|rollHeaderFile=" + rollHeaderFile +
                 "|rollPayloadFiles=" + rollPayloadFiles +
+                "|syncMode=" + syncMode +
+                "|checksumMode=" + checksumMode +
                 "|appenderConfig={" + appenderConfig + "}" +
                 "|pollerConfig={" + pollerConfig + "}" +
                 "|entryReaderConfig={" + entryReaderConfig + "}" +
                 "|entryIteratorConfig={" + entryIteratorConfig + "}" +
                 "|indexReaderConfig={" + indexReaderConfig + "}" +
+                "|durabilityConfig={" + durabilityConfig + "}" +
                 "|lifecycleListener=" + lifecycleListener +
                 "|errorListener=" + errorListener;
     }

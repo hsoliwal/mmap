@@ -27,12 +27,15 @@ import org.tools4j.mmap.core.base.Describable;
 import org.tools4j.mmap.core.base.ErrorListener;
 import org.tools4j.mmap.core.base.LifecycleListener;
 import org.tools4j.mmap.core.config.CoreConfigurations;
+import org.tools4j.mmap.core.internal.FileChannels;
 import org.tools4j.mmap.core.unsafe.Unsafe;
 import org.tools4j.mmap.mapping.api.AccessMode;
 import org.tools4j.mmap.mapping.api.FileInitialiser;
 import org.tools4j.mmap.mapping.config.MappingConfigurations;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -43,10 +46,12 @@ import static org.tools4j.mmap.mapping.api.NullValues.NULL_ADDRESS;
 import static org.tools4j.mmap.mapping.api.NullValues.NULL_POSITION;
 import static org.tools4j.mmap.mapping.impl.MappingValidations.validateMaxFileSize;
 import static org.tools4j.mmap.mapping.impl.MappingValidations.validateMinFileSize;
+import static org.tools4j.mmap.mapping.impl.MappingValidations.validateOverlapSize;
 import static org.tools4j.mmap.mapping.impl.MappingValidations.validateRegionSize;
 
 /**
- * A {@link FileMapper} for a file that grows on demand between a minimum and maximum size.
+ * A {@link FileMapper} for a file that grows on demand between a minimum and maximum size, in multiples of the minimum
+ * size. The file is physically larger by the overlap size, so that the last region can be mapped with its overlap.
  * <p>
  * <b>Note:</b> This class is <b>thread safe</b>; {@code map} and {@code unmap} may be called concurrently from
  * multiple threads.
@@ -56,7 +61,8 @@ public class ExpandableSizeFileMapper implements FileMapper, Describable {
     private final File file;
     private final long minFileSize;
     private final long maxFileSize;
-    private final FileChannelProvider fileChannelProvider;
+    private final int overlapSize;
+    private final FileHandle fileHandle;
     private final PreToucher preToucher;
     private final AtomicLong fileLengthCache = new AtomicLong();
     private final AtomicBoolean fileSizeExtensionLatch = new AtomicBoolean();
@@ -65,8 +71,9 @@ public class ExpandableSizeFileMapper implements FileMapper, Describable {
                                     final long minFileSize,
                                     final long maxFileSize,
                                     final int regionSize,
+                                    final int overlapSize,
                                     final FileInitialiser fileInitialiser) {
-        this(file, minFileSize, maxFileSize, regionSize, fileInitialiser,
+        this(file, minFileSize, maxFileSize, regionSize, overlapSize, fileInitialiser,
                 MappingConfigurations.defaultLifecycleListener(), CoreConfigurations.defaultErrorListener());
     }
 
@@ -74,6 +81,33 @@ public class ExpandableSizeFileMapper implements FileMapper, Describable {
                                     final long minFileSize,
                                     final long maxFileSize,
                                     final int regionSize,
+                                    final int overlapSize,
+                                    final FileInitialiser fileInitialiser,
+                                    final LifecycleListener lifecycleListener,
+                                    final ErrorListener errorListener) {
+        this(file, FileHandle.lockFileFor(AccessMode.READ_WRITE, file), minFileSize, maxFileSize, regionSize,
+                overlapSize, fileInitialiser, lifecycleListener, errorListener);
+    }
+
+    /**
+     * Constructor for a file guarded by the given lock file, the one of its stream if it is a rolling file.
+     *
+     * @param file              the file
+     * @param lockFile          the lock file guarding the file
+     * @param minFileSize       the min file size, the size the file grows by, zero for the region size
+     * @param maxFileSize       the max file size, without the overlap
+     * @param regionSize        the region size
+     * @param overlapSize       the overlap size
+     * @param fileInitialiser   the file initialiser
+     * @param lifecycleListener the lifecycle listener
+     * @param errorListener     the error listener
+     */
+    public ExpandableSizeFileMapper(final File file,
+                                    final File lockFile,
+                                    final long minFileSize,
+                                    final long maxFileSize,
+                                    final int regionSize,
+                                    final int overlapSize,
                                     final FileInitialiser fileInitialiser,
                                     final LifecycleListener lifecycleListener,
                                     final ErrorListener errorListener) {
@@ -81,6 +115,8 @@ public class ExpandableSizeFileMapper implements FileMapper, Describable {
         validateRegionSize(regionSize);
         validateMinFileSize(minFileSize);
         validateMaxFileSize(maxFileSize);
+        validateOverlapSize(regionSize, overlapSize);
+        //noinspection IfStatementWithIdenticalBranches
         if (minFileSize == 0) {
             if (maxFileSize % regionSize != 0) {
                 throw new IllegalArgumentException("Max file size must be a multiple of region size " + regionSize +
@@ -100,9 +136,12 @@ public class ExpandableSizeFileMapper implements FileMapper, Describable {
             this.minFileSize = minFileSize;
             this.maxFileSize = maxFileSize;
         }
-        this.fileChannelProvider = new FileChannelProvider(this, AccessMode.READ_WRITE, file, fileInitialiser,
-                minFileSize, lifecycleListener, errorListener);
-        this.preToucher = new PreToucher();
+        this.overlapSize = overlapSize;
+        this.fileHandle = new FileHandle(this, AccessMode.READ_WRITE, file, lockFile, fileInitialiser,
+                minFileSize == 0 ? 0 : minFileSize + overlapSize, MappingConfigurations.defaultZeroFillMode(),
+                lifecycleListener, errorListener);
+        this.preToucher = new PreToucher(this, file, true, MappingConfigurations.defaultPreTouchMode(),
+                errorListener);
     }
 
     @Override
@@ -111,29 +150,54 @@ public class ExpandableSizeFileMapper implements FileMapper, Describable {
     }
 
     @Override
-    public long map(final long position, final int length, final boolean preTouch) {
+    public long map(final long position, final int length, final MappingMode mode) {
         assert position >= 0;
         assert length >= 0;
-        //NOTE: relying on fileChannelProvider's closed check
-        if (position + length > maxFileSize) {
+        //NOTE: relying on fileHandle's closed check
+        final boolean ifExists = mode == MappingMode.MAP_IF_EXISTS;
+        if (position + length > mappingLimit()) {
+            if (ifExists) {
+                return NULL_ADDRESS;
+            }
             throw new IllegalArgumentException("Attempt to map [" + position + ", " + (position + length - 1) + "] " +
-                    "exceeds max file size " + maxFileSize + " for file " + file);
+                    "exceeds max file size " + maxFileSize + " plus overlap size " + overlapSize + " for file " + file);
         }
-        final FileChannel channel = fileChannelProvider.get();
+        final FileChannel channel = ifExists ? fileHandle.channelIfExists() : fileHandle.channel();
         if (channel == null || !channel.isOpen()) {
             return NULL_ADDRESS;
         }
-        ensureFileLength(position + length);
+        if (ifExists) {
+            if (!fileCovers(channel, position + length)) {
+                return NULL_ADDRESS;
+            }
+        } else {
+            ensureFileLength(position + length);
+        }
         final long address = FileChannels.map(channel, AccessMode.READ_WRITE.mapMode(), position, length);
-        if (preTouch) {
+        if (mode == MappingMode.MAP_AND_TOUCH) {
             preToucher.preTouch(position, length, address);
         }
         return address;
     }
 
+    /**
+     * Returns whether the file is at least the given length, querying its length only if the cached length is shorter,
+     * as another process may have extended the file
+     */
+    private boolean fileCovers(final FileChannel channel, final long minLength) {
+        if (minLength <= fileLengthCache.get()) {
+            return true;
+        }
+        try {
+            return minLength <= fileLengthCache.accumulateAndGet(channel.size(), Math::max);
+        } catch (final IOException e) {
+            throw new UncheckedIOException("Failed to get the length of file " + file, e);
+        }
+    }
+
     @Override
     public long mappingLimit() {
-        return maxFileSize;
+        return maxFileSize + overlapSize;
     }
 
     @Override
@@ -144,13 +208,25 @@ public class ExpandableSizeFileMapper implements FileMapper, Describable {
         FileChannels.unmap(address, length);
     }
 
+    @Override
+    public void sync(final long position, final long address, final int offset, final int length) {
+        assert position >= 0;
+        validateNotClosed(this);
+        final FileChannel channel = fileHandle.channel();
+        if (channel == null) {
+            throw new IllegalStateException("Failed to open file channel for file " + file);
+        }
+        FileChannels.force(channel, address + offset, length);
+    }
+
     private void ensureFileLength(final long minLength) {
         long cachedFileLength = fileLengthCache.get();
         if (minLength <= cachedFileLength) {
             return;
         }
-        if (minLength > maxFileSize) {
-            throw new IllegalStateException("Exceeded max file size " + maxFileSize + " for file " + file);
+        if (minLength > mappingLimit()) {
+            throw new IllegalStateException("Exceeded max file size " + maxFileSize + " plus overlap size " +
+                    overlapSize + " for file " + file);
         }
         //NOTE: threads waiting for another thread's extension spin on the cached length, published before the latch is
         //      released, so they neither query the file length nor contend for the channel's lock meanwhile; they
@@ -159,7 +235,7 @@ public class ExpandableSizeFileMapper implements FileMapper, Describable {
         while (cachedFileLength < minLength) {
             if (tryExtensionLatch && fileSizeExtensionLatch.compareAndSet(false, true)) {
                 try {
-                    final long fileLength = fileChannelProvider.extend(newFileLength(minLength));
+                    final long fileLength = fileHandle.extendTo(newFileLength(minLength));
                     cachedFileLength = fileLengthCache.accumulateAndGet(fileLength, Math::max);
                 } finally {
                     fileSizeExtensionLatch.set(false);
@@ -172,20 +248,22 @@ public class ExpandableSizeFileMapper implements FileMapper, Describable {
         }
     }
 
+    /** Returns the smallest multiple of min file size plus overlap size that is at least the given length */
     private long newFileLength(final long minLength) {
-        final long newFileLength = minFileSize + minFileSize * ((minLength - 1) / minFileSize);
-        assert newFileLength <= maxFileSize : "newFileLen exceeds maxFileSize";
+        final long minLogicalLength = Math.max(1, minLength - overlapSize);
+        final long newFileLength = minFileSize + minFileSize * ((minLogicalLength - 1) / minFileSize) + overlapSize;
+        assert newFileLength <= mappingLimit() : "newFileLen exceeds maxFileSize plus overlapSize";
         return newFileLength;
     }
 
     @Override
     public boolean isClosed() {
-        return fileChannelProvider.isClosed();
+        return fileHandle.isClosed();
     }
 
     @Override
     public void close() {
-        if (fileChannelProvider.closeIfNeeded()) {
+        if (fileHandle.closeIfOpened()) {
             preToucher.reset();
         }
     }
@@ -196,6 +274,7 @@ public class ExpandableSizeFileMapper implements FileMapper, Describable {
                 .append(":file=").append(file.getPath())
                 .append("|minFileSize=").append(minFileSize)
                 .append("|maxFileSize=").append(maxFileSize)
+                .append("|overlapSize=").append(overlapSize)
                 .append("|closed=").append(isClosed());
     }
 
